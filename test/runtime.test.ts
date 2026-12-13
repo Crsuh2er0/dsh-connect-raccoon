@@ -346,3 +346,14 @@ test('签到：authorization_verify 保持失败，不被当成验证码', async
   assert.equal(result.results[0]?.outcome, 'failed', '登录态失效不是验证码');
   h.runtime.dispose();
 });
+test('设置页目录保留已禁用模型，模型选择器仍然过滤', async () => {
+  const id = 'sensenova-6.8-flash-lite';
+  const h = harness({ state: { disabledModels: [id] } });
+  const status = await h.runtime.status();
+  const listed = status.catalog.models.find((model) => model.id === id);
+
+  assert.ok(listed !== undefined, '已禁用的模型必须仍在设置列表里，否则无法重新勾选');
+  assert.equal(listed.enabled, false, '列表里应显示为未勾选');
+  assert.ok(!h.runtime.catalog().some((model) => model.id === id), '模型选择器不应包含它');
+  h.runtime.dispose();
+});

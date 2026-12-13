@@ -210,11 +210,36 @@ for (const [name, entry] of slots) {
       size: 16,
       active: false,
     };
+    // 胶囊门控要有行为断言：选中小浣熊时渲染，其它 provider 或没有投影时必须是 null。
+    if (name === 'conversation.input.left') {
+      const blank = { ...props, useConversation: () => false };
+      const active = { ...props, useConversation: () => true };
+      const withProjection = (next, lastUsed) => ({ ...blank, useProjection: () => ({ next, lastUsed }) });
+      const raccoon = entry.component(withProjection({ provider: 'raccoon', model: 'kimi-k3' }, undefined));
+      const other = entry.component(withProjection({ provider: 'deepseek', model: 'deepseek-chat' }, undefined));
+      const none = entry.component(blank);
+      const staleLastUsed = entry.component(withProjection(undefined, { provider: 'raccoon', model: 'kimi-k3' }));
+      const activeLastUsed = entry.component({
+        ...active,
+        useProjection: () => ({ next: undefined, lastUsed: { provider: 'raccoon', model: 'kimi-k3' } }),
+      });
+      const sessionActiveLastUsed = entry.component({
+        ...blank,
+        useSession: () => true,
+        useProjection: () => ({ next: undefined, lastUsed: { provider: 'raccoon', model: 'kimi-k3' } }),
+      });
+      if (raccoon === null || raccoon === undefined) throw new Error('选中小浣熊时应渲染积分胶囊');
+      if (other !== null) throw new Error('其它 provider 时不应渲染积分胶囊');
+      if (none === null || none === undefined) throw new Error('旧宿主没有 useProjection 时应保持显示');
+      if (staleLastUsed !== null) throw new Error('新对话不应继承 lastUsed');
+      if (activeLastUsed === null || activeLastUsed === undefined) throw new Error('已有内容的会话应保留 lastUsed');
+      if (sessionActiveLastUsed === null || sessionActiveLastUsed === undefined) throw new Error('会话已有消息时应保留 lastUsed');
+      rendered.push({ name, note: 'raccoon 渲染；其它 provider / 无投影 / 新对话 lastUsed 为 null；已有会话 lastUsed 渲染' });
+      continue;
+    }
     const tree = entry.component(props);
     if (tree === null || tree === undefined) {
-      // 胶囊在 provider 不匹配时返回 null 是预期行为；其它槽位返回 null 是空的按钮。
-      if (name === 'conversation.input.left') rendered.push({ name, note: 'provider 不匹配时返回 null（预期）' });
-      else rendered.push({ name, note: '返回 null' });
+      rendered.push({ name, note: '返回 null' });
       continue;
     }
     rendered.push({ name, note: `渲染成功（${String(typeof tree)}）` });

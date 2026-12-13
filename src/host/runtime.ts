@@ -253,7 +253,10 @@ export function createRuntime(options: RuntimeOptions): Runtime {
         source: catalog.source,
         fetchedAtMs: catalog.fetchedAtMs === 0 ? null : catalog.fetchedAtMs,
         error: catalogError,
-        models: visibleModels(catalog.models, state.disabledModels, { showHidden: state.showHiddenModels }),
+        // 设置页要能看到并重新勾选已禁用的模型：这里只按 hidden 过滤，
+        // 禁用状态由每行的 `enabled` 字段表达。模型选择器走 catalog()/onCatalog，
+        // 那条路径仍然按 disabledModels 过滤。
+        models: visibleModels(catalog.models, [], { showHidden: state.showHiddenModels }),
       },
       login: login.view(),
       checkin: lastCheckin,
