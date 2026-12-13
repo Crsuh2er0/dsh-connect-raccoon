@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![npm](https://img.shields.io/npm/v/dsh-connect-raccoon?color=cb3837)](https://www.npmjs.com/package/dsh-connect-raccoon)
-[![DSH 内核](https://img.shields.io/badge/DSH-0.2.1--rc.1%20~%200.2.x-2f6f4f.svg)](#安装与版本对应)
+[![DSH 内核](https://img.shields.io/badge/DSH-0.2.1--rc.1%20~%200.3.x-2f6f4f.svg)](#安装与版本对应)
 
 > 把**商汤小浣熊**（SenseTime Raccoon，[xiaohuanxiong.com](https://xiaohuanxiong.com)）接进 DeepSeek Harness：
 > **有客户端就自动读**它的登录态，**没有客户端就网页授权或微信扫码**登录；
@@ -45,9 +45,11 @@ dsh plugin --profile desktop add link:/path/to/dsh-connect-raccoon
 > 仍是旧的。`node scripts/gate.mjs` 的 `check-profile` 会钉住它；红了就在 profile 目录跑
 > `pnpm install --force`。
 
-**版本对应**：本插件声明支持 `@deepseek-ai/dsh-llm` 的 `0.2.1-rc.1` – `0.2.9` 各预发布线
-与 `0.2.x` 正式版（范围里逐段列出 rc 分支 —— 写成 `>=0.2.1-rc.1 <0.3` 反而匹配不到
-`0.2.2-rc.1` 这类更高的预发布内核）。在 Windows + Desktop profile 上开发与验证。
+**版本对应**：本插件声明支持 `@deepseek-ai/dsh-llm` 的 `0.2.1-rc.1` – `0.2.9` 各预发布线、
+`0.2.x` 正式版，以及 `0.3.0-rc.1` 起的 `0.3.x`（范围里逐段列出 rc 分支 —— 写成
+`>=0.2.1-rc.1 <0.3` 反而匹配不到 `0.2.2-rc.1` 这类更高的预发布内核）。
+`0.3.0-rc.1` 已在本机验证：类型检查、154 条单测、构建与全部离线探针通过。
+在 Windows + Desktop profile 上开发与验证。
 
 ---
 
