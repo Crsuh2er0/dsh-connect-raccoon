@@ -20,6 +20,8 @@ export type UpstreamErrorCode =
   | 'bad-request'
   | 'qr-invalid'
   | 'qr-expired'
+  | 'captcha-required'
+  | 'already-claimed'
   | 'network-error'
   | 'timeout'
   | 'invalid-response'
@@ -85,6 +87,9 @@ export const UPSTREAM_CODE_MAP: Readonly<Record<string, UpstreamErrorCode>> = Ob
   // 积分
   points_insufficient: 'out-of-credit',
   insufficient_points: 'out-of-credit',
+  // 桌面端 1.3.0 把 1000206 当作验证码结果（app.asar 的 73280 模块里
+  // `n = 1000206 === t` 即 captchaResult）。
+  '1000206': 'captcha-required',
   // 扫码
   AUTH_QRCODE_INVALID: 'qr-invalid',
   AUTH_QRCODE_EXPIRED: 'qr-expired',
@@ -97,11 +102,49 @@ const CODE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   '200003': '登录态已失效，请换一个账号或重新登录',
   '100002': '续期凭据格式非法，请重新登录',
   '200035': '授权码已失效（一次性，可能已用过），请重新发起登录',
+  '1000206': '每日积分领取需要人机验证',
   user_model_rate_limited: '该模型的吞吐额度被限（不是请求频率），请稍后重发或换一个模型',
   AUTH_QRCODE_INVALID: '二维码无效，请重新发起扫码登录',
   AUTH_QRCODE_EXPIRED: '二维码已过期，请重新发起扫码登录',
   AUTH_QRCODE_NOT_FOUND: '二维码不存在或已失效，请重新发起扫码登录',
 });
+
+/** 每日领取 `data.status` 的已知取值 → 分类；未知值不在这里猜。 */
+export const CLAIM_STATUS_MAP: Readonly<Record<string, UpstreamErrorCode>> = Object.freeze({
+  captcha_required: 'captcha-required',
+  need_captcha: 'captcha-required',
+  verify_required: 'captcha-required',
+  already_claimed: 'already-claimed',
+  duplicate_claim: 'already-claimed',
+});
+
+/** 每日领取 `data.status` 的展示文案。 */
+const CLAIM_STATUS_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
+  captcha_required: '每日积分领取需要人机验证',
+  need_captcha: '每日积分领取需要人机验证',
+  verify_required: '每日积分领取需要人机验证',
+  already_claimed: '每日积分今天已经领取',
+  duplicate_claim: '每日积分今天已经领取',
+});
+
+/**
+ * 把每日领取的 `data.status` 归一成稳定错误。
+ *
+ * 只认已知枚举：未知状态返回 `undefined`，由调用方报 invalid-response，
+ * 避免用子串匹配把 `not_claimed` 之类误判成已领取。
+ *
+ * @param status - 上游 `data.status` 原值。
+ * @returns 稳定错误；成功或未知状态为 undefined。
+ */
+export function claimStatusError(status: string): RaccoonError | undefined {
+  const code = CLAIM_STATUS_MAP[status];
+  if (code === undefined) return undefined;
+  return new RaccoonError({
+    code,
+    message: CLAIM_STATUS_MESSAGES[status] ?? `每日积分领取状态：${status}`,
+    upstreamCode: status,
+  });
+}
 
 /** 从任意值里取一个字符串字段。 */
 function stringOf(value: unknown): string | undefined {

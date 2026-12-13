@@ -183,9 +183,13 @@
 | `members` | `{ids: string[]}` | 设置池成员名单 | `{ok, status}` |
 | `settings` | `{patch: {...}}` | 改插件状态 | `{ok, status}` |
 | `test-account` | `{accountId: string, modelId?: string}` | 发一次真实体积探测（**花钱**） | `{ok, probe}` |
-| `checkin` | `{accountIds?: string[]}` | 给指定/勾选账号逐个签到（**写操作**） | `{ok, results}` |
+| `checkin` | `{accountIds?: string[]}` | 给指定/勾选账号逐个领取每日积分（**写操作**：`prepare` → `claim`，验证码按需提示） | `{ok, results}` |
 | `import-accounts` | `{text: string}` | 粘 JSON 导入（**必须带令牌**；脱敏记录会被跳过） | `{ok, imported, skipped}` |
 | `export-accounts` | `{accountIds?: string[]}` | 导出到 `$DSH_HOME/raccoon-vault/exports/*.json`（**令牌落文件、不进页面**） | `{ok, count, path, text}`（`text` 是脱敏预览） |
+
+`checkin.results[].outcome` 取值：`claimed`（上游确认到账）、`already`（今日无可领）、
+`captcha-required`（需人机验证，去客户端领取）、`failed`、`unsupported`（企业版/教育版）、
+`cancelled`（插件卸载）。只有 `claimed` / `already` 算成功。
 
 **`error.code` 取值**（稳定标识，不随文案变）：
 `not-configured`、`loopback-only`、`already-running`、`not-running`、`no-such-account`、

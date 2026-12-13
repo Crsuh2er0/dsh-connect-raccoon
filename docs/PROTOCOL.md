@@ -1005,7 +1005,7 @@ if (available === undefined) throw new Error('小浣熊额度响应格式无法�
 
 **企业版要带 `X-Org-Code`**：`FE-WORK` 的 `getBalance()` —— `headers: e ? {"X-Org-Code":(0,n.Wb)()} : void 0`，`e = (0,n.IJ)()` 即「是否企业版」。
 
-### 6.2 签到：**没有签到端点**，是按天幂等发放
+### 6.2 签到：旧版按天幂等发放；桌面端 1.3.0 起有独立领取接口
 
 **这是最容易误解的一点。**
 
@@ -1074,6 +1074,28 @@ if (raccoonDay(day) !== today) continue      // today 按 Asia/Shanghai 算
 **这是一个产品决策，不是技术限制** —— 如果你要做「一键签到」，`setting_info` 是可行手段（服务端按天幂等，重复调用安全）。
 
 `CONNECT` **完全不做签到**（只有余额读取，`upstream.ts:365-384`），`RACCOON_CHECKIN_URL = 'https://xiaohuanxiong.com/work/home'` 只是给用户点过去的链接。
+
+#### 2026-12-14 更新：桌面端 1.3.0 的独立领取接口
+
+第一方证据：桌面端 `app.asar` 的 `out/_next/static/chunks/75222-08ef5c8e904d03c6.js`，模块 `73280`（导出 `Cp`）。类里逐字可读：
+
+```js
+static get baseUrl() { return `${origin}/api/web/points` }
+static async prepareDailyClaim() {
+  // POST `${this.baseUrl}/v2/daily-claim/prepare`, body {}
+  // → data: { claim_token, points }
+}
+static async claimDailyPoints(e) {
+  // POST `${this.baseUrl}/v2/daily-claim`, body { claim_token, captcha_param }
+  // → data: { status: "claimed", granted_points, available_points }
+}
+```
+
+同一 chunk 的领取卡片代码把 `1000206` 当作验证码结果（`n = 1000206 === t` 即 `captchaResult`），所以领取可能要求 `captcha_param`。
+
+**活体验证（2026-12-14，只 prepare、不 claim）**：用本机桌面端登录态调 `POST /api/web/points/v2/daily-claim/prepare`，返回 `points=300` 且带 `claim_token`，证明端点存在且接受桌面端 Bearer 凭据。当天积分此前已由用户在客户端领取，因此没有再次调用 `claim`。
+
+结论：上面「setting_info 触发 + bills 核对」对 1.3.0 之前的客户端仍然成立；1.3.0 的领取卡片走 prepare/claim，claim 可能需要人机验证。
 
 ### 6.3 新手奖励：两条 grant
 

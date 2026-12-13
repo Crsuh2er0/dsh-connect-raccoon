@@ -16,7 +16,7 @@ import {
   SITE_ORIGIN,
 } from '../constants.ts';
 import { parseCatalog, type Catalog } from './catalog.ts';
-import { RaccoonError, classifyThrown, classifyUpstream } from './errors.ts';
+import { RaccoonError, claimStatusError, classifyThrown, classifyUpstream } from './errors.ts';
 
 /**
  * 一个主站地址派生出的全部端点。
@@ -36,6 +36,8 @@ export interface Endpoints {
   iam: string;
   /** 积分与账单。 */
   points: string;
+  /** 积分域根路径：v1 余额/账单与 v2 每日领取都挂在它下面。 */
+  pointsRoot: string;
 }
 
 /**
@@ -53,6 +55,7 @@ export function endpointsOf(siteOrigin?: string): Endpoints {
     auth: `${site}/api/web/auth/v1`,
     iam: `${site}/api/iam/v1`,
     points: `${site}/api/web/points/v1`,
+    pointsRoot: `${site}/api/web/points`,
   };
 }
 
@@ -105,6 +108,22 @@ export interface RaccoonClientOptions {
   siteOrigin?: string;
 }
 
+/** 每日积分领取的预备结果。 */
+export interface DailyClaimPreparation {
+  /** 一次性领取凭证。 */
+  claimToken: string;
+  /** 本次可领取的积分；0 表示今天没有可领的。 */
+  points: number;
+}
+
+/** 每日积分领取结果。 */
+export interface DailyClaimResult {
+  /** 实际到账积分。 */
+  grantedPoints: number;
+  /** 领取后的可用积分。 */
+  availablePoints: number;
+}
+
 /** 上游客户端。 */
 export interface RaccoonClient {
   fetchCatalog(accessToken: string, signal?: AbortSignal): Promise<Catalog>;
@@ -116,8 +135,11 @@ export interface RaccoonClient {
   exchangeAuthorizationCode(code: string): Promise<TokenPair>;
   fetchUserInfo(accessToken: string): Promise<UserInfo>;
   confirmIamSession(accessToken: string): Promise<string | undefined>;
-  settingInfo(accessToken: string): Promise<unknown>;
-  fetchBills(accessToken: string): Promise<unknown>;
+  prepareDailyClaim(accessToken: string): Promise<DailyClaimPreparation>;
+  claimDailyPoints(
+    accessToken: string,
+    input: { claimToken: string; captchaParam: string },
+  ): Promise<DailyClaimResult>;
 }
 
 /** 当前平台的身份头取值；网关按它区分通道。 */
@@ -162,6 +184,13 @@ function str(value: unknown): string | undefined {
 function num(value: unknown): number | undefined {
   const number = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
   return Number.isFinite(number) ? number : undefined;
+}
+
+/** 200 响应里的业务错误码 → RaccoonError；成功返回 undefined。 */
+function businessFailure(payload: unknown, fallback: string): RaccoonError | undefined {
+  const code = obj(payload)?.['code'];
+  if (code === undefined || code === 0 || code === '0' || code === 'OK' || code === 'ok') return undefined;
+  return classifyUpstream({ status: 200, payload, fallback });
 }
 
 /**
@@ -317,12 +346,43 @@ export function createRaccoonClient(options: RaccoonClientOptions = {}): Raccoon
       }
     },
 
-    async settingInfo(accessToken) {
-      return await json({ url: `${endpoints.site}/api/web/office/v3/setting_info`, headers: identityHeaders(endpoints.site, accessToken) });
+    async prepareDailyClaim(accessToken) {
+      const payload = await json({
+        url: `${endpoints.pointsRoot}/v2/daily-claim/prepare`,
+        method: 'POST',
+        headers: identityHeaders(endpoints.site, accessToken),
+        body: {},
+      });
+      const failure = businessFailure(payload, '每日积分领取准备失败');
+      if (failure !== undefined) throw failure;
+      const data = obj(obj(payload)?.['data']) ?? {};
+      const claimToken = str(data['claim_token']);
+      const points = num(data['points']);
+      if (claimToken === undefined || points === undefined) {
+        throw new RaccoonError({ code: 'invalid-response', message: '每日积分领取准备结果不完整' });
+      }
+      return { claimToken, points };
     },
 
-    async fetchBills(accessToken) {
-      return await json({ url: `${endpoints.points}/bills`, headers: identityHeaders(endpoints.site, accessToken) });
+    async claimDailyPoints(accessToken, input) {
+      const payload = await json({
+        url: `${endpoints.pointsRoot}/v2/daily-claim`,
+        method: 'POST',
+        headers: identityHeaders(endpoints.site, accessToken),
+        body: { claim_token: input.claimToken, captcha_param: input.captchaParam },
+      });
+      const failure = businessFailure(payload, '每日积分领取失败');
+      if (failure !== undefined) throw failure;
+      const data = obj(obj(payload)?.['data']) ?? {};
+      const status = str(data['status']);
+      const statusFailure = status === undefined ? undefined : claimStatusError(status);
+      if (statusFailure !== undefined) throw statusFailure;
+      const grantedPoints = num(data['granted_points']);
+      const availablePoints = num(data['available_points']);
+      if (status !== 'claimed' || grantedPoints === undefined || availablePoints === undefined) {
+        throw new RaccoonError({ code: 'invalid-response', message: '每日积分领取结果未确认' });
+      }
+      return { grantedPoints, availablePoints };
     },
   };
 }

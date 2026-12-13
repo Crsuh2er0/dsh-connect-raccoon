@@ -55,6 +55,16 @@ export interface ModelView {
   enabled: boolean;
 }
 
+/** 一次签到尝试的稳定结果（契约 §三）。 */
+export type CheckinOutcome = 'claimed' | 'already' | 'captcha-required' | 'failed' | 'unsupported' | 'cancelled';
+
+/** 单个账号的签到结果。 */
+export interface CheckinResult {
+  accountId: string;
+  outcome: CheckinOutcome;
+  message: string;
+}
+
 /** 状态文档。 */
 export interface StatusDocument {
   schemaVersion: 1;
@@ -95,7 +105,7 @@ export interface StatusDocument {
   checkin: {
     supported: boolean;
     lastRunAtMs: number | null;
-    results: Array<{ accountId: string; outcome: string; message: string }>;
+    results: CheckinResult[];
   };
   /**
    * 完整插件状态 + 配置项 `reuseDesktop`。
@@ -136,7 +146,7 @@ export interface StatusInput {
   login: LoginView;
   checkin: {
     lastRunAtMs: number | null;
-    results: Array<{ accountId: string; outcome: string; message: string }>;
+    results: CheckinResult[];
   };
   state: PluginState;
   reuseDesktop: boolean;

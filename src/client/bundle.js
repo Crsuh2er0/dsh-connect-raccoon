@@ -152,6 +152,7 @@
     importResult: '已导入 {imported} 个，跳过 {skipped} 个',
     checkinEmpty: '没有可签到的账号（勾选进池或先添加账号）。',
     checkinSummary: '签到 {total} 个：成功 {ok} 个，失败 {failed} 个',
+    checkinCaptchaSummary: '签到 {total} 个：成功 {ok} 个，需验证 {captcha} 个，未完成 {failed} 个',
     testRunning: '测试中…',
     effectiveLine: '实际使用：{label}',
     effectiveReason: '选择依据：{reason}',
@@ -342,6 +343,7 @@
     importResult: 'Imported {imported}, skipped {skipped}',
     checkinEmpty: 'No account to check in (pool some or add one first).',
     checkinSummary: 'Checked in {total}: {ok} ok, {failed} failed',
+    checkinCaptchaSummary: 'Checked in {total}: {ok} ok, {captcha} need verification, {failed} unfinished',
     testRunning: 'Testing…',
     effectiveLine: 'Actually used: {label}',
     effectiveReason: 'Chosen because: {reason}',
@@ -995,9 +997,20 @@
             var results = result !== undefined && Array.isArray(result.results) ? result.results : undefined;
             if (results === undefined) return '';
             var ok = 0;
+            var captcha = 0;
             results.forEach(function (item) {
-              if (item !== null && typeof item === 'object' && item.outcome !== 'failed') ok += 1;
+              if (item === null || typeof item !== 'object') return;
+              if (item.outcome === 'claimed' || item.outcome === 'already') ok += 1;
+              else if (item.outcome === 'captcha-required') captcha += 1;
             });
+            if (captcha > 0) {
+              return t('checkinCaptchaSummary', {
+                total: credits(results.length),
+                ok: credits(ok),
+                captcha: credits(captcha),
+                failed: credits(results.length - ok - captcha)
+              });
+            }
             return t('checkinSummary', {
               total: credits(results.length),
               ok: credits(ok),

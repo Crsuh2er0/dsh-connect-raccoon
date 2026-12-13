@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   RaccoonError,
   UPSTREAM_CODE_MAP,
+  claimStatusError,
   classifyThrown,
   classifyUpstream,
 } from '../src/protocol/errors.ts';
@@ -99,4 +100,11 @@ test('classifyThrown：普通 Error → network-error；TimeoutError → timeout
   const original = new RaccoonError({ code: 'rate-limited', message: '用例' });
   const passed = classifyThrown(original);
   assert.equal(passed, original, '已是 RaccoonError 时应返回同一引用，不要重新包装');
+});
+
+test('claimStatusError：已知状态归一成稳定码，未知状态返回 undefined', () => {
+  assert.equal(claimStatusError('captcha_required')?.code, 'captcha-required', '验证码状态应归类');
+  assert.equal(claimStatusError('already_claimed')?.code, 'already-claimed', '已领取状态应归类');
+  assert.equal(claimStatusError('not_claimed'), undefined, '未知状态不能靠子串猜');
+  assert.equal(claimStatusError('claimed'), undefined, '成功状态不算错误');
 });

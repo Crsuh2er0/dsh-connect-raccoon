@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { beijingDay, msUntilNextBeijingDay, todayAlreadyClaimed } from '../src/host/auto-checkin.ts';
+import { beijingDay, msUntilNextBeijingDay } from '../src/host/auto-checkin.ts';
 
 const DAY = 86_400_000;
 
@@ -23,11 +23,4 @@ test('msUntilNextBeijingDay：结果永远在 (0, 一天 + 一分钟]', () => {
     const delay = msUntilNextBeijingDay(Date.parse('2026-01-01T00:00:00Z') + index * 7_919_000);
     assert.ok(delay > 0 && delay <= DAY + 60_000, `越界：${delay}`);
   }
-});
-
-test('todayAlreadyClaimed：账单里出现北京日期才算已领取', () => {
-  const now = Date.parse('2026-12-13T20:00:00Z'); // 北京 12-14 04:00
-  assert.equal(todayAlreadyClaimed({ items: [{ date: '2026-12-14' }] }, now), true);
-  assert.equal(todayAlreadyClaimed({ items: [{ date: '2026-12-13' }] }, now), false);
-  assert.equal(todayAlreadyClaimed(undefined, now), false);
 });

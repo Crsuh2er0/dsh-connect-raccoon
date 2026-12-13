@@ -231,6 +231,93 @@ test('fetchBalance：真实响应形状（data.available_points）→ total 取�
   }
 });
 
+test('prepareDailyClaim：POST /api/web/points/v2/daily-claim/prepare → 读出 claim_token 与 points', async () => {
+  const stub = await startStub(() => ({
+    body: JSON.stringify({ code: 0, data: { claim_token: 'claim-1', points: 300 } }),
+  }));
+  try {
+    const prepared = await makeClient(stub.fetchImpl).prepareDailyClaim('tok');
+    const request = stub.requests[0]!;
+    assert.equal(request.method, 'POST', `方法应为 POST，实际 ${request.method}`);
+    assert.equal(request.path, '/api/web/points/v2/daily-claim/prepare', `路径应为 prepare，实际 ${request.path}`);
+    expectIdentityHeaders(request, 'tok');
+    assert.deepEqual(prepared, { claimToken: 'claim-1', points: 300 }, '应读出领取凭证与积分数');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('claimDailyPoints：POST /api/web/points/v2/daily-claim 带 claim_token/captcha_param → 读出 granted/available', async () => {
+  const stub = await startStub(() => ({
+    body: JSON.stringify({ code: 0, data: { status: 'claimed', granted_points: 300, available_points: 3300 } }),
+  }));
+  try {
+    const result = await makeClient(stub.fetchImpl).claimDailyPoints('tok', { claimToken: 'claim-1', captchaParam: '' });
+    const request = stub.requests[0]!;
+    assert.equal(request.method, 'POST', `方法应为 POST，实际 ${request.method}`);
+    assert.equal(request.path, '/api/web/points/v2/daily-claim', `路径应为 claim，实际 ${request.path}`);
+    expectIdentityHeaders(request, 'tok');
+    assert.equal(request.body, JSON.stringify({ claim_token: 'claim-1', captcha_param: '' }), '请求体应原样带凭证与验证码参数');
+    assert.deepEqual(result, { grantedPoints: 300, availablePoints: 3300 }, '应读出到账与可用积分');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('claimDailyPoints：业务码非 0 → 抛错并保留 upstreamCode', async () => {
+  const stub = await startStub(() => ({
+    body: JSON.stringify({ code: 1000206, message: 'captcha required' }),
+  }));
+  try {
+    const error = await expectRaccoonError(() =>
+      makeClient(stub.fetchImpl).claimDailyPoints('tok', { claimToken: 'claim-1', captchaParam: '' }),
+    );
+    assert.equal(String(error.upstreamCode), '1000206', `应保留上游业务码，实际 ${String(error.upstreamCode)}`);
+    assert.equal(error.code, 'captcha-required', `1000206 应映射成 captcha-required，实际 ${error.code}`);
+  } finally {
+    await stub.close();
+  }
+});
+test('claimDailyPoints：data.status=captcha_required（code 0）→ 抛 captcha-required', async () => {
+  const stub = await startStub(() => ({
+    body: JSON.stringify({ code: 0, data: { status: 'captcha_required' } }),
+  }));
+  try {
+    const error = await expectRaccoonError(() =>
+      makeClient(stub.fetchImpl).claimDailyPoints('tok', { claimToken: 'claim-1', captchaParam: '' }),
+    );
+    assert.equal(error.code, 'captcha-required', `status 表达的验证码要求应归类，实际 ${error.code}`);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('claimDailyPoints：data.status=already_claimed（code 0）→ 抛 already-claimed', async () => {
+  const stub = await startStub(() => ({
+    body: JSON.stringify({ code: 0, data: { status: 'already_claimed' } }),
+  }));
+  try {
+    const error = await expectRaccoonError(() =>
+      makeClient(stub.fetchImpl).claimDailyPoints('tok', { claimToken: 'claim-1', captchaParam: '' }),
+    );
+    assert.equal(error.code, 'already-claimed', `status 表达的已领取应归类，实际 ${error.code}`);
+  } finally {
+    await stub.close();
+  }
+});
+test('claimDailyPoints：data.status=not_claimed → invalid-response，不靠子串误判', async () => {
+  const stub = await startStub(() => ({
+    body: JSON.stringify({ code: 0, data: { status: 'not_claimed' } }),
+  }));
+  try {
+    const error = await expectRaccoonError(() =>
+      makeClient(stub.fetchImpl).claimDailyPoints('tok', { claimToken: 'claim-1', captchaParam: '' }),
+    );
+    assert.equal(error.code, 'invalid-response', `未知状态应报 invalid-response，实际 ${error.code}`);
+  } finally {
+    await stub.close();
+  }
+});
 test('chatStream：POST /api/web/llm/v2/chat/completions 回 200 text/event-stream → 直接返回 Response.ok=true', async () => {
   const stub = await startStub(() => ({
     status: 200,
