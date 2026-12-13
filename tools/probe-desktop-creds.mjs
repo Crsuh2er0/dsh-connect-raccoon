@@ -274,9 +274,11 @@ function describeNode(value, key, depth) {
 /**
  * Resolve candidate credential paths the same way the app does.
  *
- * Order mirrors `desktopAuthCandidatesFor()` in the reference implementation:
- * an explicit file env var wins outright, then the directory env var, then the
- * default under the home directory. The home directory itself is reported twice
+ * Order mirrors `desktopAuthCandidates()` in src/credentials/desktop.ts:
+ * `RACCOON_AUTH_FILE` wins outright, then `BOX_AGENT_CONFIG_DIR`, then
+ * `BOX_AGENT_HOME`; without an explicit override it lists the legacy
+ * `~/.box-agent/config`, the new `~/.office-raccoon/agent/config`, and the
+ * Windows `%APPDATA%` profile. The home directory itself is reported twice
  * — once from `os.homedir()` and once from the environment — because a mismatch
  * between them is a real source of "the file is there but the plugin cannot see
  * it" bugs on Windows (MSYS `HOME` vs `USERPROFILE`).
@@ -284,13 +286,17 @@ function describeNode(value, key, depth) {
 function resolveCandidates() {
   const explicitFile = process.env.RACCOON_AUTH_FILE?.trim()
   const configDirEnv = process.env.BOX_AGENT_CONFIG_DIR?.trim()
+  const agentHomeEnv = process.env.BOX_AGENT_HOME?.trim()
+  const appData = process.env.APPDATA?.trim()
   const home = homedir()
   const homeFromEnv = process.env.HOME?.trim()
   const userProfile = process.env.USERPROFILE?.trim()
 
   const resolvedDir = configDirEnv !== undefined && configDirEnv !== ''
     ? configDirEnv
-    : path.join(home, ...CONFIG_DIR_REL)
+    : agentHomeEnv !== undefined && agentHomeEnv !== ''
+      ? path.join(agentHomeEnv, 'config')
+      : path.join(home, ...CONFIG_DIR_REL)
 
   const candidates = []
   const push = (file, via) => {
@@ -304,14 +310,20 @@ function resolveCandidates() {
   } else {
     if (configDirEnv !== undefined && configDirEnv !== '') {
       push(path.join(configDirEnv, 'auth.json'), 'BOX_AGENT_CONFIG_DIR')
+    } else if (agentHomeEnv !== undefined && agentHomeEnv !== '') {
+      push(path.join(agentHomeEnv, 'config', 'auth.json'), 'BOX_AGENT_HOME')
     }
-    push(path.join(home, ...CONFIG_DIR_REL, 'auth.json'), 'os.homedir()')
+    push(path.join(home, ...CONFIG_DIR_REL, 'auth.json'), 'os.homedir()/.box-agent')
+    push(path.join(home, '.office-raccoon', 'agent', 'config', 'auth.json'), 'os.homedir()/.office-raccoon/agent')
+    if (appData !== undefined && appData !== '') {
+      push(path.join(appData, 'office-raccoon', 'agent', 'config', 'auth.json'), 'APPDATA/office-raccoon/agent')
+    }
     // Only surface these alternates when they actually differ.
     if (userProfile !== undefined && userProfile !== '' && path.resolve(userProfile) !== path.resolve(home)) {
-      push(path.join(userProfile, ...CONFIG_DIR_REL, 'auth.json'), 'USERPROFILE')
+      push(path.join(userProfile, ...CONFIG_DIR_REL, 'auth.json'), 'USERPROFILE/.box-agent')
     }
     if (homeFromEnv !== undefined && homeFromEnv !== '' && path.resolve(homeFromEnv) !== path.resolve(home)) {
-      push(path.join(homeFromEnv, ...CONFIG_DIR_REL, 'auth.json'), 'HOME')
+      push(path.join(homeFromEnv, ...CONFIG_DIR_REL, 'auth.json'), 'HOME/.box-agent')
     }
   }
 
@@ -321,6 +333,8 @@ function resolveCandidates() {
     userProfile,
     explicitFile: explicitFile ?? null,
     configDirEnv: configDirEnv ?? null,
+    agentHomeEnv: agentHomeEnv ?? null,
+    appData: appData ?? null,
     resolvedDir,
     candidates,
   }
@@ -373,6 +387,7 @@ async function probeCredentials(resolution) {
       isFile: info?.isFile() ?? false,
       size: info?.size,
       mtime: info?.mtime?.toISOString(),
+      mtimeMs: info?.mtimeMs,
       mode: info === undefined ? undefined : `0${(info.mode & 0o777).toString(8)}`,
       dirExists: existsSync(path.dirname(candidate.file)),
     }
@@ -458,7 +473,14 @@ async function probeCredentials(resolution) {
   }
 
   // Directory tree, so a future build's extra files show up.
-  const configDir = path.dirname(resolution.candidates[0]?.file ?? '')
+  // Mirror the plugin's choice: the newest existing credential file wins, so the
+  // tree describes the directory of the file actually in use, not the first path.
+  const active = results
+    .filter(entry => entry.isFile && typeof entry.mtimeMs === 'number')
+    .sort((left, right) => right.mtimeMs - left.mtimeMs)[0]
+  const configDir = active === undefined
+    ? path.dirname(resolution.candidates[0]?.file ?? '')
+    : path.dirname(active.file)
   const tree = configDir !== '' && existsSync(configDir) ? await listTree(configDir) : []
 
   return { candidates: results, configDir, tree }
@@ -949,9 +971,11 @@ async function collect(options) {
       userProfile: resolution.userProfile,
       explicitFile: resolution.explicitFile,
       configDirEnv: resolution.configDirEnv,
+      agentHomeEnv: resolution.agentHomeEnv,
+      appData: resolution.appData,
       resolvedDir: resolution.resolvedDir,
       candidates: resolution.candidates,
-      envOverridesActive: Boolean(resolution.explicitFile ?? resolution.configDirEnv),
+      envOverridesActive: Boolean(resolution.explicitFile ?? resolution.configDirEnv ?? resolution.agentHomeEnv),
     },
     credentials,
     install: {
@@ -986,6 +1010,8 @@ function render(report) {
   }
   push(`   RACCOON_AUTH_FILE : ${report.resolution.explicitFile ?? '<unset>'}`)
   push(`   BOX_AGENT_CONFIG_DIR: ${report.resolution.configDirEnv ?? '<unset>'}`)
+  push(`   BOX_AGENT_HOME    : ${report.resolution.agentHomeEnv ?? '<unset>'}`)
+  push(`   APPDATA           : ${report.resolution.appData ?? '<unset>'}`)
   push(`   resolved dir      : ${report.resolution.resolvedDir}`)
   for (const entry of report.credentials.candidates ?? []) {
     push(`   - ${entry.file}  [via ${entry.via}]`)

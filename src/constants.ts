@@ -105,8 +105,20 @@ export const VAULT_DIRNAME = 'raccoon-vault';
 /** 插件状态文件名。 */
 export const STATE_FILENAME = 'dsh-connect-raccoon-state.json';
 
-/** 桌面端凭据目录（相对家目录）；`BOX_AGENT_CONFIG_DIR` 可整体覆盖。 */
+/** 旧版桌面端凭据目录（相对家目录）；`BOX_AGENT_CONFIG_DIR` 可整体覆盖。 */
 export const DESKTOP_CONFIG_DIRNAME = '.box-agent/config';
+
+/** 新版桌面端的 profile 根目录（用户目录下；agent home 在其下的 agent/）。 */
+export const DESKTOP_OFFICE_PROFILE_DIRNAME = '.office-raccoon';
+
+/** `%APPDATA%` 下新版桌面端的目录名（不带点，与用户目录下的 `.office-raccoon` 区分）。 */
+export const DESKTOP_OFFICE_APPDATA_DIRNAME = 'office-raccoon';
+
+/** 新版桌面端 agent home 在 profile 根下的目录名。 */
+export const DESKTOP_AGENT_HOME_DIRNAME = 'agent';
+
+/** agent home 下的配置子目录名（`auth.json` 就在它里面）。 */
+export const DESKTOP_AGENT_CONFIG_SUBDIR = 'config';
 
 /** 桌面端凭据文件名。 */
 export const DESKTOP_AUTH_FILENAME = 'auth.json';

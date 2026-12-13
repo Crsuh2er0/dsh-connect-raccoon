@@ -254,9 +254,9 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   const desktopHint = (code: string): string => {
     switch (code) {
       case 'desktop-missing':
-        return '本机没装小浣熊桌面端（找不到 ~/.box-agent/config/auth.json）。没有客户端就用「网页登录」或「扫码登录」';
+        return '本机没找到小浣熊桌面端的登录态（~/.box-agent、~/.office-raccoon/agent、%APPDATA%\\office-raccoon\\agent 下都没有 auth.json）。先打开客户端登录一次；仍找不到就用 RACCOON_AUTH_FILE 指定文件。没有客户端就用「网页登录」或「扫码登录」';
       case 'desktop-unreadable':
-        return '找到了客户端凭据文件，但没有读权限。检查文件权限，或用网页登录';
+        return '找到了客户端凭据文件，但都读不动（权限被拒或被占用）。检查这些文件的权限，或用网页登录';
       case 'desktop-no-token':
         return '客户端凭据文件在，但里面没有可用的登录令牌 —— 先在小浣熊客户端里登录一次，再回来点这个按钮';
       case 'desktop-encrypted':

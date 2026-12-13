@@ -13,12 +13,12 @@
 | 问题 | 结论 |
 | --- | --- |
 | 本机装了桌面端吗 | **没装**。注册表三处、文件系统、进程、协议处理器、下载目录全部无命中 |
-| 凭据文件在不在 | **不在**。`C:\Users\xingx\.box-agent\config\auth.json` 不存在 |
+| 凭据文件在不在 | 侦察机上是 **不在**（`C:\Users\xingx\.box-agent\config\auth.json` 不存在）；新版客户端可能写在 profile 下的 `agent/config/auth.json`，解析顺序见 §1 |
 | `agent2api.db` 在不在 | **不在**。`~/.agent2api/` 目录都不存在 |
 | 凭据文件长什么样 | 扁平 JSON，5 个键：`access_token`、`refresh_token`、`office_identity`、`office_org_name`、`office_org_role`，**明文**（非加密信封） |
 | 能读到期时间吗 | 能。文档自身**不存**过期时间，只能解 JWT 的 `exp`（access ≈3h，refresh ≈30d） |
-| 桌面端能同时登多账号吗 | **不能**。一个 `auth.json` 一份登录态，账户池拿不到；要第二账号只能靠 `BOX_AGENT_CONFIG_DIR` 整体换 profile |
-| 写回可行吗 | 可行，但**默认应当只读**；只在临近过期时刷新一次并原子写回，首次写回前备份到 `$DSH_HOME` |
+| 桌面端能同时登多账号吗 | **不能**。一个 `auth.json` 一份登录态，账户池拿不到；要第二账号只能靠 `BOX_AGENT_CONFIG_DIR` / `BOX_AGENT_HOME` 整体换 profile |
+| 写回可行吗 | 可行，但**默认应当只读**；只在临近过期时刷新一次并原子写回，首次写回前在凭据同目录留一份备份 |
 
 本机实测完整输出：
 
@@ -31,15 +31,18 @@ node tools/probe-desktop-creds.mjs --json   # 机器读
 
 ## 1. 凭据文件的确切位置
 
-参考实现 `RACCOON_PRIMARY` 里把路径写死成三段，解析顺序如下（`desktopAuthCandidatesFor()`）：
+桌面端的 agent home 由 `BOX_AGENT_HOME` / `BOX_AGENT_CONFIG_DIR` / profile 布局共同决定，解析顺序如下（`desktopAuthCandidates()`）：
 
 | 优先级 | 来源 | 拼出的路径 |
 | --- | --- | --- |
 | 1 | 环境变量 `RACCOON_AUTH_FILE` | 直接当**文件**路径用，短路其余全部 |
 | 2 | 环境变量 `BOX_AGENT_CONFIG_DIR` | `<该目录>/auth.json` |
-| 3 | 默认 | `os.homedir()/.box-agent/config/auth.json` |
+| 3 | 环境变量 `BOX_AGENT_HOME` | `<该目录>/config/auth.json` |
+| 4 | 默认（旧版客户端） | `os.homedir()/.box-agent/config/auth.json` |
+| 5 | 默认（新版客户端 profile） | `os.homedir()/.office-raccoon/agent/config/auth.json` |
+| 6 | 默认（Windows `%APPDATA%` profile） | `%APPDATA%/office-raccoon/agent/config/auth.json` |
 
-Windows 上的默认值就是 `C:\Users\<user>\.box-agent\config\auth.json`。
+Windows 上的旧版默认值就是 `C:\Users\<user>\.box-agent\config\auth.json`；新版客户端实测把登录态写在 `C:\Users\<user>\.office-raccoon\agent\config\auth.json`。多个候选同时存在时取 **mtime 最新**的普通文件（最近写入的那份才是活跃登录态）。
 
 > **本机实测**：`HOME=C:/Users/xingx`（MSYS 风格）、`USERPROFILE=C:\Users\xingx`、`os.homedir()=C:\Users\xingx`，三者指向同一目录，无分歧；`RACCOON_AUTH_FILE` 与 `BOX_AGENT_CONFIG_DIR` 均未设置。
 >
@@ -168,6 +171,10 @@ verdict: not installed (no registry, filesystem or process evidence)
 | `~/Downloads` 安装包 | **0** |
 | `.box-agent` 目录（全盘 shallow） | **不存在** |
 
+> 2026-12-13 更新：新版桌面端（1.3.0）把 agent home 放在 profile 根目录下，实测登录态在
+> `C:\Users\<user>\.office-raccoon\agent\config\auth.json`。上表是侦察机当时的快照；
+> 插件现在按 §1 的顺序探测多个候选，不再只认 `.box-agent`。
+
 ### 3.3 一条踩过的坑（必须记住）
 
 本机 `%APPDATA%` 下有 `kdesk` 与 `kdesk_yyb` 两个目录，名字很像某个桌面端，且 `kdesk` 有 8KB 内容。**实测它们是金山壁纸 SDK 的日志目录**（`kdesk/log/kwallpapersdkdll.log`），与本项目无关。
@@ -243,8 +250,8 @@ await rename(temp, path)                                          // 原子替�
 1. **默认只读**：token 未过期就直接用，**不发任何网络请求**。这是绝大多数时间的路径。
 2. **只在余量内刷新**：参考实现用 `refreshMarginMs = 5 分钟`（300000ms）；进入余量才刷新。
 3. **单飞（single-flight）**：`inflight` Promise 合流，并发请求共享同一次刷新。**这一条在小浣熊上比别处更重要**，因为并发刷新 = 烧掉唯一令牌。
-4. **刷新后写回**：保留未知字段 + 保持 `DESKTOP_TOKEN_KEYS` 键序，`0600`，临时文件 + rename。
-5. **首次写回前备份**：把被替换的文档原文存到 `$DSH_HOME`（参考实现落在 `join(dirname(ownPath), \`${ownFilename}-desktop-backup\`)`，即 `$DSH_HOME/.raccoon-auth.json-desktop-backup`），`0600`。这是唯一回滚材料。
+4. **刷新后写回**：保留未知字段 + 保持 `DESKTOP_TOKEN_KEYS` 键序，`0600`，临时文件 + rename。写回前会复核文件里的令牌仍等于探测快照，不一致就放弃；与桌面端跨进程并发时，`rename` 前仍有一个极窄窗口。
+5. **首次写回前备份**：把被替换的文档原文存到凭据文件同目录的 `.auth.json.dsh-backup`，`0600`。这是唯一回滚材料。
 6. **撞 `refresh_conflict` 先重读**：错误文本包含 `refresh_conflict` 或 **`200822`**（`isConflict()` 判据）。此时 App 很可能刚自己刷新过，**先重读 App 文件**，拿到有效令牌就继续；拿不到才报错并提示「打开一次小浣熊重新登录」。
 7. **退出登录只删自己的**：`logout()` 只删插件自留副本、`.lock` 与备份，**绝不动 App 的 `auth.json`**——删了等于把用户从客户端登出。
 
@@ -332,14 +339,16 @@ node tools/probe-desktop-creds.mjs --json --no-registry
     "home": "...", "homeFromEnv": "...", "userProfile": "...",
     "explicitFile": null,                // RACCOON_AUTH_FILE
     "configDirEnv": null,                // BOX_AGENT_CONFIG_DIR
+    "agentHomeEnv": null,                // BOX_AGENT_HOME
+    "appData": null,                     // %APPDATA%
     "resolvedDir": "...",
-    "candidates": [{ "file": "...", "via": "os.homedir()" }],
+    "candidates": [{ "file": "...", "via": "os.homedir()/.box-agent" }],
     "envOverridesActive": false
   },
   "credentials": {
     "candidates": [{
       "file": "...", "exists": false, "isFile": false,
-      "size": 0, "mode": "0600", "siblings": ["auth.json"]
+      "size": 0, "mtimeMs": 0, "mode": "0600", "siblings": ["auth.json"]
     }],
     "configDir": "...", "tree": []
   },
@@ -394,7 +403,7 @@ node tools/probe-desktop-creds.mjs --json --no-registry
 2. **默认只读**。token 未过期就用，不发请求。这覆盖 99% 的使用时长。
 3. **只在余量内刷新，且单飞**。5 分钟余量，`inflight` 合流。
 4. **刷新必须写回**，保字段、保键序、`0600`、临时文件 + rename。
-5. **首次写回前备份到 `$DSH_HOME`**，`0600`。
+5. **首次写回前在凭据同目录备份**（`.auth.json.dsh-backup`），`0600`。
 6. **`refresh_conflict` / `200822` 先重读**，再决定报错。
 7. **`logout` 不动 App 文件**。
 8. **账户池不要指望客户端**。桌面端单账号；多账号自己维护，或走网页扫码通道。
@@ -402,6 +411,9 @@ node tools/probe-desktop-creds.mjs --json --no-registry
 ### 8.1 本机的实际建议
 
 由于本机**没装客户端、也没有 `agent2api.db`**，当前唯一可行的取号路径是：
+
+> 2026-12-13 更新：新版客户端的凭据可能在 `~/.office-raccoon/agent/config/auth.json`；
+> 插件已自动探测 §1 列出的候选，仍找不到时用 `RACCOON_AUTH_FILE` 指过去。
 
 - 装桌面端并登录一次，然后走上面的只读复用；或
 - 让用户手工提供 token；或
@@ -415,11 +427,11 @@ node tools/probe-desktop-creds.mjs --json --no-registry
 
 | 项 | 值 |
 | --- | --- |
-| 凭据文件（默认） | `C:\Users\<user>\.box-agent\config\auth.json` |
-| 目录覆盖 | `BOX_AGENT_CONFIG_DIR` |
+| 凭据文件（默认，按序探测） | `~/.box-agent/config/auth.json` → `~/.office-raccoon/agent/config/auth.json` → `%APPDATA%\office-raccoon\agent\config\auth.json` |
+| 目录覆盖 | `BOX_AGENT_CONFIG_DIR` 或 `BOX_AGENT_HOME` |
 | 文件覆盖 | `RACCOON_AUTH_FILE` |
-| 插件自留副本 | `$DSH_HOME/.raccoon-auth.json` |
-| 写回备份 | `$DSH_HOME/.raccoon-auth.json-desktop-backup` |
+| 插件自留副本 | `$DSH_HOME/raccoon-vault/accounts/*.json`（`selected.json` 存当前选用） |
+| 写回备份 | `<凭据同目录>/.auth.json.dsh-backup` |
 | 刷新冲突标记 | `refresh_conflict` / `200822` |
 | 上游网关 | `https://xiaohuanxiong.com/api/web/llm/v2` |
 | 探针 | `tools/probe-desktop-creds.mjs` |

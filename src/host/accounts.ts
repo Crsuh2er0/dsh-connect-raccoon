@@ -166,7 +166,11 @@ export function createAccounts(options: AccountsOptions): Accounts {
       };
       await options.vault.save(updated);
       if (updated.source === 'desktop' && options.writeBackDesktop()) {
-        const probe = await probeDesktop();
+        // 锁定采纳时的那个文件：多份桌面端凭据并存时，按 mtime 重新探测可能在
+        // 文件之间翻转，把 A 账号轮转后的令牌写进 B 的文件、覆盖 B 的登录态。
+        const probe = updated.desktopPath === undefined
+          ? await probeDesktop()
+          : await probeDesktop({ env: { ...process.env, RACCOON_AUTH_FILE: updated.desktopPath } });
         if (probe.exists && probe.keyOrderMatchesApp) {
           const written = await writeBackDesktop({
             probe,
@@ -178,6 +182,10 @@ export function createAccounts(options: AccountsOptions): Accounts {
             // 桌面端下次刷新会撞 refresh_conflict。
             options.warn(`令牌写回桌面端失败（${written.reason}）：桌面端下次刷新可能需要重新登录`);
           }
+        } else if (!probe.exists) {
+          options.warn(`桌面端凭据文件 ${probe.authPath} 不存在，跳过写回轮转后的令牌`);
+        } else {
+          options.warn('桌面端凭据文件的键序与客户端不一致，跳过写回（避免改动它的文件形状）');
         }
       }
       return outcome.accessToken;

@@ -57,8 +57,10 @@ dsh plugin --profile desktop add link:/path/to/dsh-connect-raccoon
 
 ### 有客户端：自动读，零操作
 
-插件读桌面端写给本地 agent 的那个文件：`~/.box-agent/config/auth.json`
-（`BOX_AGENT_CONFIG_DIR` 可整体搬走，`RACCOON_AUTH_FILE` 可直指文件）。
+插件读桌面端写给本地 agent 的那个文件，按优先级依次尝试：
+`RACCOON_AUTH_FILE`（直指文件）→ `BOX_AGENT_CONFIG_DIR`（配置目录）→ `BOX_AGENT_HOME`（agent home）→
+默认候选 `~/.box-agent/config/auth.json`、`~/.office-raccoon/agent/config/auth.json`、
+`%APPDATA%\office-raccoon\agent\config\auth.json`。多个候选同时存在时取最近修改的那份（列表顺序只在 mtime 相同时作为并列决胜）。
 启动时自动探测一次并把登录态收进池子。
 
 **桌面端要一直开着吗？** 不用。读的是**文件**，不是进程。只要登录过且凭据没过期，关掉 App 照样能用。
@@ -67,8 +69,8 @@ dsh plugin --profile desktop add link:/path/to/dsh-connect-raccoon
 上游的账号模型也是单值槽。要第二个账号，用下面两种登录方式之一。
 
 **会改我的客户端文件吗？** 默认只在**令牌轮转时**写回（不写回会让客户端下次刷新撞
-`refresh_conflict` 并被登出）。写回保键序、保未知字段、临时文件 + rename，首次写回前在
-`$DSH_HOME` 留一份备份。想完全不写回就把配置里的 `writeBackDesktop` 关掉 —— 代价是客户端会掉一次登录。
+`refresh_conflict` 并被登出）。写回保键序、保未知字段、临时文件 + rename，首次写回前在凭据
+文件同目录留一份 `.auth.json.dsh-backup` 备份。想完全不写回就把配置里的 `writeBackDesktop` 关掉 —— 代价是客户端会掉一次登录。
 
 ### 没客户端：网页授权（推荐）
 
