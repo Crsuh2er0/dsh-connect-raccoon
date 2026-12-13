@@ -223,16 +223,17 @@ export async function apply(ctx: Context, rawConfig: RaccoonConfig): Promise<voi
     if (closing !== undefined) await closing;
   });
 
-  // 5. 启动后预热：把网络请求推到 apply 之外（apply 期间宿主还在装配插件树）。
-  if (config.warmOnStart) {
-    const timer = setTimeout(() => {
-      if (disposed) return;
-      void runtime?.warm().catch((error: unknown) => {
-        warn(`预热失败（不影响模型路由）：${error instanceof Error ? error.message : String(error)}`);
-      });
-    }, 0);
-    timer.unref?.();
-  }
+  // 5. 启动后处理：把网络请求推到 apply 之外（apply 期间宿主还在装配插件树）。
+  // 自动签到与 warmOnStart 无关：即使不预热目录，也该按状态补跑一次。
+  const timer = setTimeout(() => {
+    if (disposed) return;
+    runtime?.syncAutoCheckin();
+    if (!config.warmOnStart) return;
+    void runtime?.warm().catch((error: unknown) => {
+      warn(`预热失败（不影响模型路由）：${error instanceof Error ? error.message : String(error)}`);
+    });
+  }, 0);
+  timer.unref?.();
 
   // 6. 配置变化：重新解析登录态与目录。
   const offUpdate = (

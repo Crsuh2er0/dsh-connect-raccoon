@@ -21,10 +21,16 @@ import type { DesktopProbe } from '../credentials/desktop.ts';
 import { accountIdFor, decodeJwtFacts, type StoredAccount, type Vault } from '../credentials/vault.ts';
 import type { Accounts } from './accounts.ts';
 import { pickAccount } from './pool.ts';
+import { beijingDay, msUntilNextBeijingDay, todayAlreadyClaimed } from './auto-checkin.ts';
 import { createLoginManager, type LoginManager, type LoginView } from './login.ts';
 import { buildStatus, type StatusDocument } from './status.ts';
 import type { PluginState } from '../state.ts';
 import type { RaccoonAction } from './routes.ts';
+
+/** 自动签到定时器句柄的最小形状（Node 的 Timeout 有 unref；测试注入的可以是空对象）。 */
+export interface AutoCheckinTimer {
+  unref?: () => void;
+}
 
 /** 运行时依赖。 */
 export interface RuntimeOptions {
@@ -43,6 +49,10 @@ export interface RuntimeOptions {
   /** 目录变化后通知 adapter 重建 profiles。 */
   onCatalog?: (models: readonly CatalogModel[]) => void;
   now?: () => number;
+  /** 排定时器的实现（测试注入）；默认 `setTimeout`。 */
+  setTimer?: (callback: () => void, delayMs: number) => AutoCheckinTimer;
+  /** 清定时器的实现（测试注入）；默认 `clearTimeout`。 */
+  clearTimer?: (handle: AutoCheckinTimer) => void;
 }
 
 /** 运行时。 */
@@ -55,6 +65,8 @@ export interface Runtime {
   catalog(): readonly CatalogModel[];
   /** 启动后预热：目录、桌面端收号、账号续期。 */
   warm(): Promise<void>;
+  /** 同步自动签到定时器：开启时补一次并排下一次，关闭时清掉。 */
+  syncAutoCheckin(): void;
   /** 登录管理器（卸载时要 dispose）。 */
   login: LoginManager;
   /** 释放资源。 */
@@ -77,6 +89,10 @@ interface FailoverRecord {
  */
 export function createRuntime(options: RuntimeOptions): Runtime {
   const now = options.now ?? ((): number => Date.now());
+  const setTimer = options.setTimer
+    ?? ((callback: () => void, delayMs: number): AutoCheckinTimer => setTimeout(callback, delayMs));
+  const clearTimer = options.clearTimer
+    ?? ((handle: AutoCheckinTimer): void => { clearTimeout(handle as ReturnType<typeof setTimeout>); });
   /** 目录缓存；初始就是兜底表（选择器不能空着）。 */
   let catalog: Catalog = { models: [...FALLBACK_CATALOG], fetchedAtMs: 0, source: 'fallback' };
   let catalogError: string | null = null;
@@ -87,6 +103,12 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     results: [],
   };
   let disposed = false;
+  /** 自动签到的下一次触发句柄；开关关闭或卸载时清掉。 */
+  let autoCheckinTimer: AutoCheckinTimer | undefined;
+  /** 签到串行队列：自动与手动不能同时读「今天没领过」再各写一次。 */
+  let checkinTail: Promise<void> = Promise.resolve();
+  /** 本进程已经尝试过的自动签到日期：saveState 失败时也不重复打上游。 */
+  let autoCheckinAttemptDay = '';
 
   /** 目录写入口：唯一一处更新缓存 + 通知 adapter。 */
   const setCatalog = (next: Catalog, error: string | null): void => {
@@ -387,6 +409,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
           }
           const next = await options.saveState(allowed);
           options.onCatalog?.(visibleModels(catalog.models, next.disabledModels, { showHidden: next.showHiddenModels }));
+          if (allowed.autoCheckin !== undefined) syncAutoCheckin();
           return { ok: true, status: await buildStatusDocument() };
         }
 
@@ -399,11 +422,8 @@ export function createRuntime(options: RuntimeOptions): Runtime {
 
         case 'checkin': {
           const ids = readOptionalIds(body, 'accountIds') ?? options.state().enabledAccounts;
-          const results: Array<{ accountId: string; outcome: string; message: string }> = [];
-          for (const id of ids) {
-            results.push(await checkinOne(id));
-          }
-          lastCheckin = { lastRunAtMs: now(), results };
+          // 与自动签到共用一条串行队列：两边同时跑会各自读一次「今天没领过」。
+          const results = await serializeCheckin(() => runCheckin(ids));
           return { ok: true, results };
         }
 
@@ -456,10 +476,14 @@ export function createRuntime(options: RuntimeOptions): Runtime {
         }
       }
       await refreshCatalog(await tokenOfSelected());
+      syncAutoCheckin();
     },
+
+    syncAutoCheckin,
 
     dispose() {
       disposed = true;
+      clearAutoCheckinTimer();
       login.dispose();
     },
   };
@@ -502,8 +526,15 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   /** 给一个账号签到：先读状态避免重复领取，再触发一次发放。 */
   async function checkinOne(id: string): Promise<{ accountId: string; outcome: string; message: string }> {
     try {
+      // 企业版/教育版没有个人签到权益：显式传入的 id 也在这里挡住，不发出写请求。
+      const account = await options.vault.get(id);
+      if (account !== undefined && (account.identity === 'enterprise' || account.identity === 'education')) {
+        return { accountId: id, outcome: 'unsupported', message: '企业版/教育版账号不支持个人签到' };
+      }
       const token = await options.accounts.accessToken(id);
       const before = await options.client.fetchBills(token);
+      // 读请求已经在飞，但写请求不能再发：插件卸载后不该继续改账号状态。
+      if (disposed) return { accountId: id, outcome: 'cancelled', message: '插件已卸载，未发起签到' };
       const already = todayAlreadyClaimed(before, now());
       if (already) return { accountId: id, outcome: 'already', message: '今天已经领过' };
       await options.client.settingInfo(token);
@@ -518,6 +549,94 @@ export function createRuntime(options: RuntimeOptions): Runtime {
         message: error instanceof Error ? error.message : String(error),
       };
     }
+  }
+
+  /** 可签到的账号：池成员优先，没勾选时用全部账号；企业版/教育版跳过。 */
+  async function checkinIds(): Promise<string[]> {
+    const state = options.state();
+    const all = await options.vault.list();
+    const members = all.filter((account) => state.enabledAccounts.includes(account.id));
+    const candidates = members.length > 0 ? members : all;
+    return candidates
+      .filter((account) => account.identity !== 'enterprise' && account.identity !== 'education')
+      .map((account) => account.id);
+  }
+
+  /** 跑一批签到并把结果记进状态文档。 */
+  async function runCheckin(ids: readonly string[]): Promise<Array<{ accountId: string; outcome: string; message: string }>> {
+    const results: Array<{ accountId: string; outcome: string; message: string }> = [];
+    for (const id of ids) {
+      if (disposed) break;
+      results.push(await checkinOne(id));
+    }
+    if (!disposed) lastCheckin = { lastRunAtMs: now(), results };
+    return results;
+  }
+
+  /** 串行执行签到：自动与手动同时触发时不能各自读一次「今天没领过」再各写一次。 */
+  function serializeCheckin<T>(task: () => Promise<T>): Promise<T> {
+    const run = checkinTail.then(task, task);
+    checkinTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  /** 自动签到：每个北京时间日期最多跑一次；结果写进状态文档并持久化日期。 */
+  function runAutoCheckin(): Promise<void> {
+    return serializeCheckin(async () => {
+      if (disposed || !options.state().autoCheckin) return;
+      const today = beijingDay(now());
+      // 内存里的尝试记录也算数：saveState 失败时同一进程不重复打上游。
+      if (options.state().lastAutoCheckinDay === today || autoCheckinAttemptDay === today) return;
+      const ids = await checkinIds();
+      if (ids.length === 0) return;
+      autoCheckinAttemptDay = today;
+      const results = await runCheckin(ids);
+      if (disposed) return;
+      await options.saveState({ lastAutoCheckinDay: today });
+      const failed = results.filter((item) => item.outcome === 'failed').length;
+      if (failed > 0) options.warn(`自动签到：${String(failed)} 个账号失败（详见插件设置页）`);
+    });
+  }
+
+  function clearAutoCheckinTimer(): void {
+    if (autoCheckinTimer !== undefined) {
+      clearTimer(autoCheckinTimer);
+      autoCheckinTimer = undefined;
+    }
+  }
+
+  /** 排下一次北京时间零点后的签到；开关关着就不排。 */
+  function scheduleNextAutoCheckin(): void {
+    clearAutoCheckinTimer();
+    if (disposed || !options.state().autoCheckin) return;
+    autoCheckinTimer = setTimer(() => {
+      autoCheckinTimer = undefined;
+      void runAutoCheckin()
+        .catch((error: unknown) => {
+          options.warn(`自动签到失败：${error instanceof Error ? error.message : String(error)}`);
+        })
+        .finally(() => {
+          try {
+            scheduleNextAutoCheckin();
+          } catch (error) {
+            options.warn(`自动签到重排失败：${error instanceof Error ? error.message : String(error)}`);
+          }
+        });
+    }, msUntilNextBeijingDay(now()));
+    autoCheckinTimer.unref?.();
+  }
+
+  /** 状态变化后同步定时器：打开时立即补一次，关闭时清掉。 */
+  function syncAutoCheckin(): void {
+    if (disposed) return;
+    if (!options.state().autoCheckin) {
+      clearAutoCheckinTimer();
+      return;
+    }
+    void runAutoCheckin().catch((error: unknown) => {
+      options.warn(`自动签到失败：${error instanceof Error ? error.message : String(error)}`);
+    });
+    scheduleNextAutoCheckin();
   }
 
   /**
@@ -615,12 +734,6 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     return { imported, skipped };
   }
 }
-function todayAlreadyClaimed(bills: unknown, nowMs: number): boolean {
-  const beijing = new Date(nowMs + 8 * 3600_000).toISOString().slice(0, 10);
-  const text = JSON.stringify(bills);
-  return text.includes(beijing);
-}
-
 /** 版本号（诊断页与启动日志用）。 */
 export const RUNTIME_VERSION = VERSION;
 

@@ -52,11 +52,12 @@ export interface PluginState {
   /**
    * 每天自动签到（**默认关**：这是会自动改变账号状态的写操作）。
    *
-   * **尚未接线**：目前只在状态里保存、界面上没有入口、宿主也不会自动触发。
-   * 保留字段是因为签到接口与去重逻辑都已实现，接线只是加一个定时器；
-   * 在那之前它不产生任何行为 —— 不要把它当成「已支持自动签到」。
+   * 打开后宿主每天（北京时间）为可签到账号跑一次，结果写入诊断页；
+   * 同一天最多一次，日期记在 {@link lastAutoCheckinDay}。
    */
   autoCheckin: boolean;
+  /** 自动签到最近完成的北京时间日期（`YYYY-MM-DD`）；空串表示还没跑过。 */
+  lastAutoCheckinDay: string;
   /**
    * 是否在模型列表里展示上游标记为不可见的模型。
    *
@@ -79,6 +80,7 @@ export const DEFAULT_STATE: PluginState = Object.freeze({
   composerPill: true,
   pollIntervalMs: 60_000,
   autoCheckin: false,
+  lastAutoCheckinDay: '',
   showHiddenModels: false,
 }) as PluginState;
 
@@ -120,6 +122,10 @@ export function normalizeState(raw: unknown): PluginState {
   const bool = (value: unknown, fallback: boolean): boolean =>
     typeof value === 'boolean' ? value : fallback;
   const poll = typeof record['pollIntervalMs'] === 'number' ? record['pollIntervalMs'] : 0;
+  const lastAutoCheckinDay =
+    typeof record['lastAutoCheckinDay'] === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(record['lastAutoCheckinDay'])
+      ? record['lastAutoCheckinDay']
+      : '';
   return {
     schemaVersion: STATE_SCHEMA_VERSION,
     disabledModels: strings(record['disabledModels']),
@@ -128,6 +134,7 @@ export function normalizeState(raw: unknown): PluginState {
     composerPill: bool(record['composerPill'], DEFAULT_STATE.composerPill),
     pollIntervalMs: POLL_INTERVAL_CHOICES.includes(poll) ? poll : DEFAULT_STATE.pollIntervalMs,
     autoCheckin: bool(record['autoCheckin'], DEFAULT_STATE.autoCheckin),
+    lastAutoCheckinDay,
     showHiddenModels: bool(record['showHiddenModels'], DEFAULT_STATE.showHiddenModels),
   };
 }

@@ -24,6 +24,15 @@ test('readState：文件不存在 → 返回默认值（池默认关、账单开
   assert.equal(state.pollIntervalMs, 60_000, '默认刷新间隔应为 60000ms');
   assert.deepEqual(state.enabledAccounts, [], '默认勾选名单为空');
   assert.deepEqual(state.disabledModels, [], '默认没有禁用模型');
+  assert.equal(state.lastAutoCheckinDay, '', '默认还没跑过自动签到');
+});
+
+test('lastAutoCheckinDay：合法日期保留，非法值回落为空串', async (t) => {
+  const home = await freshHome(t);
+  await writeFile(join(home, STATE_FILENAME), JSON.stringify({ schemaVersion: 1, lastAutoCheckinDay: '2026-12-13' }), 'utf8');
+  assert.equal((await readState({ home })).lastAutoCheckinDay, '2026-12-13', '合法日期应保留');
+  await writeFile(join(home, STATE_FILENAME), JSON.stringify({ schemaVersion: 1, lastAutoCheckinDay: 'not-a-day' }), 'utf8');
+  assert.equal((await readState({ home })).lastAutoCheckinDay, '', '非法日期应回落为空串');
 });
 
 test('writeState：合并语义 → 先写 composerPill=false 再写 autoCheckin=true，两者都生效', async (t) => {

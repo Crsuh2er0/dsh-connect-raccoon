@@ -144,13 +144,14 @@
     ]
   },
 
-  "state": {                           // 插件状态（可写回的部分）
+  "state": {                           // 插件状态快照（部分字段仅宿主可写）
     "disabledModels": [],
     "accountPoolEnabled": false,
     "enabledAccounts": [],
     "composerPill": true,
     "pollIntervalMs": 60000,
     "autoCheckin": false,
+    "lastAutoCheckinDay": "",       // 北京时间 YYYY-MM-DD；宿主维护，浏览器不可写
     "reuseDesktop": true
   }
 }
@@ -162,6 +163,8 @@
    不许写成 `{total: 0}` —— 「不知道」不等于「没有」。
 2. 时间一律 epoch 毫秒整数。
 3. 数组顺序有含义：`accounts` 按「当前 → 池成员 → 其余，再按到期时间升序」排。
+4. `state.lastAutoCheckinDay` 由宿主维护：自动签到每个北京时间日期最多一次，当天失败不自动重试；
+   浏览器只能通过 `settings` 动作改白名单字段，写不了这个字段。
 
 ---
 
