@@ -204,6 +204,33 @@ test('fetchBalance：GET /api/web/points/v1/balance → total 取余额、过期
   }
 });
 
+test('fetchBalance：真实响应形状（data.available_points）→ total 取可用积分', async () => {
+  const stub = await startStub(() => ({
+    body: JSON.stringify({
+      biz_code: 'OK',
+      code: 0,
+      message: 'success',
+      data: {
+        available_points: 6599,
+        daily_points: 599,
+        reward_points: 6000,
+        topup_points: 0,
+        total_chargeable_points: 6599,
+        owner_type: 'users',
+        owner_id: 7133935,
+      },
+    }),
+  }));
+  try {
+    const balance = await makeClient(stub.fetchImpl).fetchBalance('tok');
+    assert.equal(balance.total, 6599, `total 应取 available_points，实际 ${String(balance.total)}`);
+    assert.equal(balance.expiringSoon, 0, '没有到期信息时 expiringSoon 应为 0');
+    assert.equal(balance.nearestExpiryMs, undefined, '没有到期信息时不应编造最近到期时间');
+  } finally {
+    await stub.close();
+  }
+});
+
 test('chatStream：POST /api/web/llm/v2/chat/completions 回 200 text/event-stream → 直接返回 Response.ok=true', async () => {
   const stub = await startStub(() => ({
     status: 200,

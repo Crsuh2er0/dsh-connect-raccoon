@@ -330,7 +330,15 @@ export function createRaccoonClient(options: RaccoonClientOptions = {}): Raccoon
 /** 解析余额信封。 */
 export function parseBalance(payload: unknown): Balance {
   const data = obj(obj(payload)?.['data']) ?? obj(payload) ?? {};
-  const total = num(data['balance']) ?? num(data['total']) ?? num(data['points']) ?? 0;
+  // 线上真实响应是 data.available_points（另有 total_chargeable_points）；
+  // 旧字段 balance/total/points 保留兼容，便于对着历史证据与假服务器回放。
+  const total =
+    num(data['available_points']) ??
+    num(data['total_chargeable_points']) ??
+    num(data['balance']) ??
+    num(data['total']) ??
+    num(data['points']) ??
+    0;
   const packagesRaw = Array.isArray(data['packages']) ? data['packages'] : Array.isArray(data['items']) ? data['items'] : [];
   const packages: Array<{ amount: number; expiresAtMs?: number }> = [];
   for (const raw of packagesRaw) {
