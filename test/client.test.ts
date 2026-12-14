@@ -526,3 +526,129 @@ test('fetchUserInfo：GET /api/web/auth/v1/user_info → 读出 nickname', async
     await stub.close();
   }
 });
+
+test('probeEffort：baseline 请求体为最小花费形状（stream + max_tokens:1、不携带 reasoning_effort）', async () => {
+  const stub = await startStub(() => ({
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+    body: 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n',
+  }));
+  try {
+    const attempt = await makeClient(stub.fetchImpl).probeEffort({ accessToken: 'tok-p', model: 'glm-5-3' });
+    assert.deepEqual(attempt, { accepted: true, refusal: false }, '200 且首帧出现应判 accepted');
+    const request = stub.requests[0]!;
+    assert.equal(request.path, '/api/web/llm/v2/chat/completions');
+    assert.deepEqual(
+      JSON.parse(request.body) as unknown,
+      { model: 'glm-5-3', messages: [{ role: 'user', content: 'ping' }], stream: true, max_tokens: 1 },
+      'baseline 请求体必须是探测协议规定的最小花费形状，且不携带 reasoning_effort',
+    );
+  } finally {
+    await stub.close();
+  }
+});
+
+test('probeEffort：携带档位时请求体带 reasoning_effort', async () => {
+  const stub = await startStub(() => ({
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+    body: 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n',
+  }));
+  try {
+    await makeClient(stub.fetchImpl).probeEffort({ accessToken: 'tok-p', model: 'glm-5-3', effort: 'low' });
+    const request = stub.requests[0]!;
+    assert.deepEqual(
+      JSON.parse(request.body) as unknown,
+      { model: 'glm-5-3', messages: [{ role: 'user', content: 'ping' }], stream: true, max_tokens: 1, reasoning_effort: 'low' },
+      '带档位探测时请求体应携带 reasoning_effort',
+    );
+  } finally {
+    await stub.close();
+  }
+});
+
+test('probeEffort：200 但空流（无首帧）→ 沉默（既非接受也非拒绝）', async () => {
+  const stub = await startStub(() => ({ status: 200, body: '' }));
+  try {
+    const attempt = await makeClient(stub.fetchImpl).probeEffort({ accessToken: 'tok-p', model: 'glm-5-3' });
+    assert.deepEqual(attempt, { accepted: false, refusal: false }, '200 但流没有开始，不能判接受');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('probeEffort：400 / 422 → 明确拒绝', async () => {
+  for (const status of [400, 422]) {
+    const stub = await startStub(() => ({ status, body: JSON.stringify({ error: 'bad' }) }));
+    try {
+      const attempt = await makeClient(stub.fetchImpl).probeEffort({ accessToken: 'tok-p', model: 'glm-5-3' });
+      assert.deepEqual(attempt, { accepted: false, refusal: true }, `HTTP ${status} 是参数级明确拒绝`);
+    } finally {
+      await stub.close();
+    }
+  }
+});
+
+test('probeEffort：非 2xx 响应体含拒绝词 → 明确拒绝；不含 → 沉默', async () => {
+  const refusing = await startStub(() => ({
+    status: 500,
+    body: JSON.stringify({ message: 'invalid_reasoning_effort' }),
+  }));
+  try {
+    const attempt = await makeClient(refusing.fetchImpl).probeEffort({ accessToken: 'tok-p', model: 'glm-5-3' });
+    assert.deepEqual(attempt, { accepted: false, refusal: true }, '拒绝词命中即明确拒绝');
+  } finally {
+    await refusing.close();
+  }
+
+  const silent = await startStub(() => ({
+    status: 500,
+    body: JSON.stringify({ message: 'internal error' }),
+  }));
+  try {
+    const attempt = await makeClient(silent.fetchImpl).probeEffort({ accessToken: 'tok-p', model: 'glm-5-3' });
+    assert.deepEqual(attempt, { accepted: false, refusal: false }, '无拒绝词的非 2xx 是沉默，不构成回答');
+  } finally {
+    await silent.close();
+  }
+});
+
+test('probeEffort：网络层异常（fetch 抛错）→ 沉默，不抛给调用方', async () => {
+  const exploding: typeof fetch = () => Promise.reject(new Error('ECONNRESET'));
+  const client = createRaccoonClient({ fetchImpl: exploding, timeoutMs: 5_000 });
+  const attempt = await client.probeEffort({ accessToken: 'tok-p', model: 'glm-5-3' });
+  assert.deepEqual(attempt, { accepted: false, refusal: false }, '网络异常归一为沉默，由探测协议整体作废');
+});
+
+test('probeEffort：流开始后读流中途异常 → 沉默（不判流式开始）', async () => {
+  // streamingBegan 的 catch 分支（reader.read() 抛错）此前没有任何测试锁定；
+  // 该分支曾把异常误判为「流式开始」，会让超时的 sentinel 被当成 non-validating
+  // 并错误缓存 14 天。必须用注入的 fetchImpl 构造「流在读取阶段抛错」的响应。
+  const explodingStream = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.error(new Error('aborted mid-stream'));
+      },
+    });
+  const fetchImpl: typeof fetch = () =>
+    Promise.resolve(new Response(explodingStream(), { status: 200 }));
+  const attempt = await makeClient(fetchImpl).probeEffort({ accessToken: 'tok-p', model: 'glm-5-3' });
+  assert.deepEqual(attempt, { accepted: false, refusal: false }, '读流异常一律算沉默，不判流式开始');
+});
+
+test('probeEffort：先吐非 data 字节再异常 → 沉默（帧到达即 accepted 由 baseline 用例覆盖）', async () => {
+  // 边界：还没有读到 data: 帧就异常 → 沉默。帧到达即 accepted 的路径已由
+  // 桩服务返回完整 SSE 的 baseline 用例覆盖，这里只锁「未到帧的异常」。
+  const lateErrorStream = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('hello'));
+        controller.error(new Error('aborted after partial bytes'));
+      },
+    });
+  const fetchImpl: typeof fetch = () =>
+    Promise.resolve(new Response(lateErrorStream(), { status: 200 }));
+  const attempt = await makeClient(fetchImpl).probeEffort({ accessToken: 'tok-p', model: 'glm-5-3' });
+  assert.deepEqual(attempt, { accepted: false, refusal: false }, '未读到 data: 帧就异常，不能判流式开始');
+});
+

@@ -119,6 +119,8 @@
         "multiplier": "x0.00",
         "promo": "限免一个月",           // 没有活动时为 null
         "reasoning": false,
+        "effortLevels": [],             // 探测确认的思考档位；未探测或为空
+        "effortValidation": null,      // validating | non-validating | null（区分「不校验」与「未探测」）
         "enabled": true                 // 用户是否启用（禁用名单之外的全部为 true）
       }
     ]
@@ -183,6 +185,7 @@
 | `members` | `{ids: string[]}` | 设置池成员名单 | `{ok, status}` |
 | `settings` | `{patch: {...}}` | 改插件状态 | `{ok, status}` |
 | `test-account` | `{accountId: string, modelId?: string}` | 发一次真实体积探测（**花钱**） | `{ok, probe}` |
+| `probe-effort` | `{modelIds?: string[]}` | 逐模型探测思考强度（**花钱**，结论按账号+目录行指纹缓存 14 天） | `{ok, accountId, results}`；results 每项为 `{modelId, validation, efforts, cached}`（validation：`validating`/`non-validating`/`unknown`；cached：是否命中缓存未重测） |
 | `checkin` | `{accountIds?: string[]}` | 给指定/勾选账号逐个领取每日积分（**写操作**：`prepare` → `claim`，验证码按需提示） | `{ok, results}` |
 | `import-accounts` | `{text: string}` | 粘 JSON 导入（**必须带令牌**；脱敏记录会被跳过） | `{ok, imported, skipped}` |
 | `export-accounts` | `{accountIds?: string[]}` | 导出到 `$DSH_HOME/raccoon-vault/exports/*.json`（**令牌落文件、不进页面**） | `{ok, count, path, text}`（`text` 是脱敏预览） |

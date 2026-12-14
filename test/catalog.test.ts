@@ -5,6 +5,7 @@ import {
   FALLBACK_CATALOG,
   MEASURED_TEXT_ONLY,
   MEASURED_VISION,
+  applyEffortProbe,
   decideVision,
   parseCatalog,
   visibleModels,
@@ -114,6 +115,132 @@ test('缺 params：目录行没有窗口字段 → contextWindow=131072、maxTok
   assert.equal(model.maxTokens, 8192, `缺 params 时 maxTokens 应为保守默认 8192，实际 ${String(model.maxTokens)}`);
 });
 
+test('倍率：上游以数字下发 billing_multiplier → 拼成 x0.75（回归：旧版只认字符串，恒为空）', () => {
+  // 真机样本（PROTOCOL-EVIDENCE §1.6）：sn-glm-5-3 的 rate 0.75。
+  const catalog = parseCatalog(
+    catalogOf([
+      { model_name: 'glm-5-3', billing_multiplier: 0.75 },
+      { model_name: 'kimi-k3', billing_multiplier: 1 },
+    ]),
+  );
+  const byId = new Map(catalog.models.map((model) => [model.id, model]));
+  assert.equal(byId.get('glm-5-3')?.multiplier, 'x0.75', '数字倍率 0.75 应解析为 x0.75');
+  assert.equal(byId.get('kimi-k3')?.multiplier, 'x1.00', '数字倍率 1 应解析为 x1.00');
+});
+
+test('倍率：折后实际倍率 billing_effective_multiplier 优先于原价倍率', () => {
+  // 协议 §4.2：折后实际倍率（≥0）优先，原价倍率兜底。
+  const catalog = parseCatalog(
+    catalogOf([
+      { model_name: 'flash', billing_multiplier: 0.2, billing_effective_multiplier: 0.1 },
+      { model_name: 'base-only', billing_multiplier: 0.2 },
+    ]),
+  );
+  const byId = new Map(catalog.models.map((model) => [model.id, model]));
+  assert.equal(byId.get('flash')?.multiplier, 'x0.10', '有折后倍率时应优先用折后值');
+  assert.equal(byId.get('base-only')?.multiplier, 'x0.20', '没有折后倍率时应回落到原价倍率');
+});
+
+test('倍率：限免模型折后倍率为 0 → x0.00（不是空串）', () => {
+  const catalog = parseCatalog(
+    catalogOf([{ model_name: 'free-model', billing_multiplier: 0.5, billing_effective_multiplier: 0 }]),
+  );
+  assert.equal(catalog.models[0]!.multiplier, 'x0.00', '限免的 0 倍率应显示 x0.00');
+});
+
+test('倍率：字段全缺或非法 → 空串（未知价格），不报错', () => {
+  const catalog = parseCatalog(
+    catalogOf([
+      { model_name: 'no-billing' },
+      { model_name: 'bad-billing', billing_multiplier: -1, billing_effective_multiplier: 'abc' },
+      { model_name: 'empty-string', billing_multiplier: '' },
+    ]),
+  );
+  const byId = new Map(catalog.models.map((model) => [model.id, model]));
+  assert.equal(byId.get('no-billing')?.multiplier, '', '没有倍率字段时应为空串');
+  assert.equal(byId.get('bad-billing')?.multiplier, '', '负数/非数字倍率应视为没有该字段');
+  assert.equal(byId.get('empty-string')?.multiplier, '', '空串倍率不能被当成 0');
+});
+
+test('倍率：字符串形态的倍率仍兼容（旧上游/测试夹具）', () => {
+  const catalog = parseCatalog(
+    catalogOf([
+      { model_name: 'string-billing', billing_multiplier: '0.75' },
+      { model_name: 'pre-x-billing', billing_multiplier: 'x1.5' },
+    ]),
+  );
+  const byId = new Map(catalog.models.map((model) => [model.id, model]));
+  assert.equal(byId.get('string-billing')?.multiplier, 'x0.75', '字符串数字倍率应补 x 前缀');
+  assert.equal(byId.get('pre-x-billing')?.multiplier, 'x1.5', '已带 x 前缀的字符串不应重复加');
+});
+
+test('促销文案：上游字段 billing_status_note → 进入 promo（回归：旧版读的字段上游不发）', () => {
+  const catalog = parseCatalog(
+    catalogOf([
+      { model_name: 'flash', billing_status_note: '限时折扣' },
+      { model_name: 'plain' },
+    ]),
+  );
+  const byId = new Map(catalog.models.map((model) => [model.id, model]));
+  assert.equal(byId.get('flash')?.promo, '限时折扣', 'billing_status_note 应作为促销文案');
+  assert.equal(byId.get('plain')?.promo, undefined, '没有促销文案时 promo 应缺省');
+});
+
+test('促销文案：discounts 明细存在但全不 active（过期残留）→ 不显示 promo', () => {
+  // 目录一次抓取展示数小时，billing_status_note 可能是过期促销的残留：
+  // 上游用 billing_discounts[].active 声明进行中的折扣，全不 active 时
+  // 挂徽章等于展示一个没有对应折扣的「限时折扣」。
+  const catalog = parseCatalog(
+    catalogOf([
+      {
+        model_name: 'expired',
+        billing_status_note: '限时折扣',
+        billing_discounts: [{ name: '老活动', multiplier: 0.8, active: false }],
+      },
+      {
+        model_name: 'live',
+        billing_status_note: '限时折扣',
+        billing_discounts: [{ name: '进行中', multiplier: 0.8, active: true }],
+      },
+      {
+        model_name: 'no-entries',
+        billing_status_note: '限时折扣',
+        billing_discounts: [],
+      },
+    ]),
+  );
+  const byId = new Map(catalog.models.map((model) => [model.id, model]));
+  assert.equal(byId.get('expired')?.promo, undefined, '明细全不 active 时不应显示过期促销文案');
+  assert.equal(byId.get('live')?.promo, '限时折扣', '有 active 折扣时应显示促销文案');
+  assert.equal(byId.get('no-entries')?.promo, '限时折扣', '明细为空数组时 note 是唯一信号，照取');
+});
+
+test('倍率：极小非零值不被 toFixed(2) 抹成 x0.00（精度兜底分支）', () => {
+  const catalog = parseCatalog(
+    catalogOf([{ model_name: 'tiny-rate', billing_multiplier: 0.001 }]),
+  );
+  assert.equal(
+    catalog.models[0]!.multiplier,
+    'x0.001',
+    '极小非零倍率应保留原精度，不能显示成免费的 x0.00',
+  );
+});
+
+test('倍率：NaN / Infinity / 空白串 / 布尔值 → 空串（非数字一律视为没有该字段）', () => {
+  const catalog = parseCatalog(
+    catalogOf([
+      { model_name: 'nan-rate', billing_multiplier: NaN },
+      { model_name: 'inf-rate', billing_multiplier: Infinity },
+      { model_name: 'blank-rate', billing_multiplier: '  ' },
+      { model_name: 'bool-rate', billing_multiplier: true },
+    ]),
+  );
+  const byId = new Map(catalog.models.map((model) => [model.id, model]));
+  for (const id of ['nan-rate', 'inf-rate', 'blank-rate', 'bool-rate']) {
+    assert.equal(byId.get(id)?.multiplier, '', `${id} 应解析为空串（未知价格）`);
+  }
+});
+
 test('识图实测表覆盖 tags：glm-5-3 带 vision 标签 → vision=false；kimi-k3 不带标签 → vision=true', () => {
   assert.ok(MEASURED_TEXT_ONLY.includes('glm-5-3'), 'MEASURED_TEXT_ONLY 应包含 glm-5-3（探针依据）');
   assert.ok(MEASURED_VISION.includes('kimi-k3'), 'MEASURED_VISION 应包含 kimi-k3（探针依据）');
@@ -162,9 +289,9 @@ test('兜底目录：FALLBACK_CATALOG → 至少 3 条，且 id/name/contextWind
 
 test('禁用名单：visibleModels → 只过滤命中 id 的条目，其余顺序不变', () => {
   const models: CatalogModel[] = [
-    { id: 'glm-5-3', name: 'GLM-5.3', vision: false, contextWindow: 131_072, maxTokens: 8_192, multiplier: '', reasoning: false },
-    { id: 'kimi-k3', name: 'Kimi-K3', vision: true, contextWindow: 262_144, maxTokens: 8_192, multiplier: '', reasoning: false },
-    { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', vision: true, contextWindow: 131_072, maxTokens: 8_192, multiplier: '', reasoning: false },
+    { id: 'glm-5-3', name: 'GLM-5.3', vision: false, contextWindow: 131_072, maxTokens: 8_192, multiplier: '', reasoning: false, effortLevels: [], hidden: false },
+    { id: 'kimi-k3', name: 'Kimi-K3', vision: true, contextWindow: 262_144, maxTokens: 8_192, multiplier: '', reasoning: false, effortLevels: [], hidden: false },
+    { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', vision: true, contextWindow: 131_072, maxTokens: 8_192, multiplier: '', reasoning: false, effortLevels: [], hidden: false },
   ];
   const visible = visibleModels(models, ['kimi-k3']);
   assert.deepEqual(
@@ -192,4 +319,81 @@ test('识图判定：上游 id 用连字符、实测表用点，归一后仍要�
 
 test('识图判定：未知模型无标签 → 保守判为 false（宁可少宣称）', () => {
   assert.equal(decideVision('brand-new-model-3000', []), false);
+});
+
+test('applyEffortProbe：validating 且有档位 → 打开开关并记录档位', () => {
+  const model: CatalogModel = {
+    id: 'glm-5-3',
+    name: 'GLM-5.3',
+    vision: false,
+    contextWindow: 1000000,
+    maxTokens: 100000,
+    multiplier: 'x0.75',
+    reasoning: false,
+    effortLevels: [],
+    hidden: false,
+  };
+  const applied = applyEffortProbe(model, { validation: 'validating', efforts: ['low', 'high'] });
+  assert.equal(applied.reasoning, true, 'validating 且有档位时开关打开');
+  assert.deepEqual(applied.effortLevels, ['low', 'high']);
+  assert.equal(applied.effortValidation, 'validating', 'validating 时应写验证结论');
+  assert.equal(applied.id, 'glm-5-3', '其余字段不变');
+});
+
+test('applyEffortProbe：non-validating / unknown / 零档位 → 一律关闭', () => {
+  const model: CatalogModel = {
+    id: 'glm-5-3',
+    name: 'GLM-5.3',
+    vision: false,
+    contextWindow: 1000000,
+    maxTokens: 100000,
+    multiplier: 'x0.75',
+    reasoning: true,
+    effortLevels: ['low'],
+    hidden: false,
+  };
+  // 已有档位的模型收到否定结论时，开关与档位都要被清掉。
+  for (const result of [
+    { validation: 'non-validating', efforts: [] },
+    { validation: 'unknown', efforts: [] },
+    { validation: 'validating', efforts: [] },
+  ]) {
+    const applied = applyEffortProbe(model, result);
+    assert.equal(applied.reasoning, false, `${result.validation} 时开关关闭`);
+    assert.deepEqual(applied.effortLevels, [], `${result.validation} 时档位清空`);
+    // unknown 保持「未探测」的缺省；non-validating 与 validating 零档位
+    // 都要写结论，界面才能区分「不校验」与「未探测」。
+    assert.equal(
+      applied.effortValidation,
+      result.validation === 'unknown' ? undefined : result.validation,
+      `${result.validation} 的验证结论落值`,
+    );
+  }
+  assert.deepEqual(model.effortLevels, ['low'], '不改输入对象');
+});
+
+test('applyEffortProbe：unknown 必须清除入参上残留的旧验证结论', () => {
+  // 场景：模型此前探测为 validating（缓存里有档位），缓存过期后重探撞上
+  // 暂态 unknown —— 返回的目录行必须回到「未探测」的缺省，否则界面会把
+  // 「未测出」显示成「无可用档位」。
+  const model: CatalogModel = {
+    id: 'glm-5-3',
+    name: 'GLM-5.3',
+    vision: false,
+    contextWindow: 1000000,
+    maxTokens: 100000,
+    multiplier: 'x0.75',
+    reasoning: true,
+    effortLevels: ['low', 'high'],
+    effortValidation: 'validating',
+    hidden: false,
+  };
+  const applied = applyEffortProbe(model, { validation: 'unknown', efforts: [] });
+  assert.equal(applied.reasoning, false);
+  assert.deepEqual(applied.effortLevels, []);
+  assert.equal(
+    applied.effortValidation,
+    undefined,
+    '暂态 unknown 必须清除旧的 validating 结论，回到「未探测」缺省',
+  );
 });

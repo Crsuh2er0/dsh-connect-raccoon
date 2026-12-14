@@ -47,6 +47,8 @@ function catalogModel(patch: Partial<CatalogModel> & { id: string }): CatalogMod
     maxTokens: 8_192,
     multiplier: 'x1.00',
     reasoning: false,
+    effortLevels: [],
+    hidden: false,
     ...patch,
   };
 }

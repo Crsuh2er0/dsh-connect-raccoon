@@ -23,18 +23,9 @@ const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 /** provider 展示名。 */
 const DISPLAY_NAME = '商汤小浣熊';
 
-/**
- * 思考档位映射。
- *
- * 上游对 `reasoning_effort` 只做**部分**校验：随便写的哨兵值也返回 200，
- * 所以「某档返回 200」证明不了它被真正执行（见 `docs/PROTOCOL.md`）。
- * 因此这里不声明任何档位，只在模型自身声明 reasoning 时把开关打开 ——
- * 宁可没有档位控制，也不给五个看起来能用、实际被忽略的选项。
- */
-const THINKING_LEVELS = { low: 'low', medium: 'medium', high: 'high' } as const;
-
 /** 把一个目录条目变成 pi-ai 的 chat model。 */
 function toPiModel(info: CatalogModel, baseUrl: string): Model<'openai-completions'> {
+  const effortLevels = info.reasoning && info.effortLevels.length > 0 ? info.effortLevels : [];
   return {
     id: info.id,
     name: info.name,
@@ -47,7 +38,10 @@ function toPiModel(info: CatalogModel, baseUrl: string): Model<'openai-completio
     maxTokens: info.maxTokens,
     reasoning: info.reasoning,
     ...(info.reasoning
-      ? { thinkingLevelMap: { ...THINKING_LEVELS }, compat: { supportsReasoningEffort: true } }
+      ? {
+          thinkingLevelMap: Object.fromEntries(effortLevels.map((level) => [level, level])),
+          compat: { supportsReasoningEffort: true },
+        }
       : {}),
   };
 }

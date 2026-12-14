@@ -116,7 +116,7 @@ NODE="C:/Users/<you>/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin
 | `probe-tools` | **工具调用透传**：`tools`/`tool_choice` 原样到上游、`tool_calls` 分片原样回宿主、`[DONE]` 保留 |
 | `verify-live` | **运行中的宿主**里 `/status` 回契约形状、无令牌字段、目录非空、客户端 bundle 在位；并比对「主进程启动时间 vs 插件安装时间」 |
 | `probe-loopback` | **对着运行中的宿主**真发一次网页登录：本地监听、`state` 64hex、错的 state 回 400、对的 state 2ms 内回 HTML、假授权码打到真上游被归类成 `code-expired` |
-| `probe-actions` | **15 个动作逐个活体巡检**：非法参数必须被拒且理由可读、可逆动作真跑再恢复、破坏性动作用不存在的 id 打（只验拒绝）、花钱的动作默认跳过 |
+| `probe-actions` | **15 个动作逐个活体巡检**：非法参数必须被拒且理由可读、可逆动作真跑再恢复、破坏性动作用不存在的 id 打（只验拒绝）、花钱的动作默认跳过（`checkin` 与 `probe-effort` 各自用 `--with-checkin` / `--with-probe` 显式开启） |
 
 `--live` 三项在插件没装进任何 profile 的机器上会自动跳过（源码仓库不等于使用者已装）。
 

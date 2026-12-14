@@ -50,6 +50,10 @@ export interface ModelView {
   multiplier: string;
   promo: string | null;
   reasoning: boolean;
+  /** 探测确认接受的思考档位；未探测或为空。 */
+  effortLevels: string[];
+  /** 探测验证结论；未探测或 unknown 时为 null（区分「未探测」与「不校验」）。 */
+  effortValidation: 'validating' | 'non-validating' | null;
   /** 上游标记为未公开（`visible:false`）；界面据此加提示，不改变可用性。 */
   hidden: boolean;
   enabled: boolean;
@@ -273,6 +277,8 @@ export function buildStatus(input: StatusInput): StatusDocument {
         multiplier: model.multiplier,
         promo: model.promo ?? null,
         reasoning: model.reasoning,
+        effortLevels: model.effortLevels,
+        effortValidation: model.effortValidation ?? null,
         hidden: model.hidden,
         enabled: !input.state.disabledModels.includes(model.id),
       })),

@@ -9,6 +9,7 @@
  */
 
 import { RaccoonError } from './errors.ts';
+import type { EffortProbeResult } from './effort.ts';
 
 /** 一条模型目录条目。 */
 export interface CatalogModel {
@@ -23,12 +24,48 @@ export interface CatalogModel {
   contextWindow: number;
   /** 单次输出上限（token）。 */
   maxTokens: number;
-  /** 计费倍率，例如 `x0.00`；拿不到为空串。 */
+  /**
+   * 计费倍率展示串，例如 `x0.00`；拿不到为空串。
+   *
+   * 上游以**数字**下发：折后实际倍率 `billing_effective_multiplier` 优先，
+   * 原价倍率 `billing_multiplier` 兜底（协议 §4.2）。
+   */
   multiplier: string;
-  /** 促销文案；没有进行中的活动时缺省。 */
+  /**
+   * 促销文案；没有进行中的活动时缺省。
+   *
+   * 协议 §4.2 的 isRateUnknown 把「倍率、折后倍率、促销明细、促销文案」四者
+   * 全无才算「未知价格」，且要求在展示层按时间窗重新推导。本插件在解析期做
+   * 保守收敛（见 {@link promoOf} 的说明），界面侧的近似判据是
+   * `multiplier === '' && promo === undefined`：没有保留 `billing_discounts`
+   * 明细，纯按明细推导的判据待有需求时再补。
+   */
   promo?: string;
-  /** 认不认 `reasoning_effort`（上游目录没有结构化声明，这里恒为 false）。 */
+  /**
+   * 是否提供思考档位控件。
+   *
+   * 上游目录**没有**思考强度的结构化声明，`reasoning` 标签也不可作依据
+   * （协议 §5.3），所以这个开关只能由用户显式触发的探测来设置：探测判为
+   * `validating` 且至少接受一个档位时为 true，其余（未探测、non-validating、
+   * unknown）为 false —— 宁可没有档位控件，也不给看起来能用、实际被忽略的选项。
+   */
   reasoning: boolean;
+  /**
+   * 探测确认接受的思考档位（validating 时非空，如 `['low','high']`）。
+   *
+   * 空数组有两种含义：尚未探测，或探测结论不支持任何档位。adapter 据此装配
+   * 档位映射；界面结合 {@link effortValidation} 区分「未探测」与「不支持」。
+   */
+  effortLevels: string[];
+  /**
+   * 探测给出的验证结论；未探测或 unknown 时缺省。
+   *
+   * 与 `effortLevels` 配合区分三态：`validating`（支持档位，档位列表非空或
+   * 为空表示校验但不提供任何档）、`non-validating`（网关不校验该字段，
+   * 探测结论无假阳性但也没有档位控件）、缺省（尚未探测）。界面据此展示，
+   * 避免把「不校验」误显示成「未探测」。
+   */
+  effortValidation?: 'validating' | 'non-validating';
   /**
    * 上游把它标记为不可见（`visible: false`）。
    *
@@ -90,6 +127,8 @@ export const FALLBACK_CATALOG: readonly CatalogModel[] = Object.freeze([
     maxTokens: 8_192,
     multiplier: '',
     reasoning: false,
+    effortLevels: [],
+    hidden: false,
   },
   {
     id: 'kimi-k3',
@@ -100,6 +139,8 @@ export const FALLBACK_CATALOG: readonly CatalogModel[] = Object.freeze([
     maxTokens: 8_192,
     multiplier: '',
     reasoning: false,
+    effortLevels: [],
+    hidden: false,
   },
   {
     id: 'deepseek-v4.1-flash',
@@ -110,6 +151,8 @@ export const FALLBACK_CATALOG: readonly CatalogModel[] = Object.freeze([
     maxTokens: 8_192,
     multiplier: '',
     reasoning: false,
+    effortLevels: [],
+    hidden: false,
   },
 ] as CatalogModel[]);
 
@@ -122,6 +165,27 @@ function str(value: unknown): string | undefined {
 function posInt(value: unknown): number | undefined {
   const number = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
   return Number.isFinite(number) && number > 0 ? Math.floor(number) : undefined;
+}
+
+/**
+ * 从任意值里取非负数字（倍率字段上游以数字下发，也兼容数字串）。
+ *
+ * 空串/空白串视为「没有这个字段」——`Number('')` 是 0，不能把它当成倍率 0。
+ */
+function nonNegativeNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : undefined;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0 ? number : undefined;
+  }
+  return undefined;
+}
+
+/** 把倍率数值拼成展示串，与 CONTRACT §二 的 `x0.00` 形状一致。 */
+function formatMultiplier(value: number): string {
+  // 过小的非零值保留原精度，避免 toFixed(2) 把它显示成 x0.00（免费）。
+  if (value !== 0 && Number(value.toFixed(2)) === 0) return `x${String(value)}`;
+  return `x${value.toFixed(2)}`;
 }
 
 /** 取一个对象。 */
@@ -193,19 +257,55 @@ export function decideVision(id: string, tags: readonly string[]): boolean {
   return tags.some((tag) => tag.toLowerCase() === 'vision');
 }
 
-/** 把一条目录行的倍率字段拼成展示串。 */
+/**
+ * 把一条目录行的倍率字段拼成展示串。
+ *
+ * 协议 §4.2 的倍率算法：上游以**数字**下发倍率，折后实际倍率
+ * `billing_effective_multiplier`（≥0）优先，原价倍率 `billing_multiplier`
+ * 兜底。负数/非数字视为没有该字段，继续向下回退。
+ */
 function multiplierOf(row: Record<string, unknown>): string {
-  const direct = str(row['billing_multiplier']) ?? str(row['multiplier']);
-  if (direct !== undefined) return direct.startsWith('x') ? direct : `x${direct}`;
+  const effective = nonNegativeNumber(row['billing_effective_multiplier']);
+  if (effective !== undefined) return formatMultiplier(effective);
+  const base = nonNegativeNumber(row['billing_multiplier']);
+  if (base !== undefined) return formatMultiplier(base);
+  // 兜底：个别上游形态把倍率写成字符串，或塞进 billing 子对象。
   const billing = obj(row['billing']);
-  const nested = billing === undefined ? undefined : str(billing['multiplier']);
-  if (nested !== undefined) return nested.startsWith('x') ? nested : `x${nested}`;
+  const nested = billing === undefined ? undefined : nonNegativeNumber(billing['multiplier']);
+  if (nested !== undefined) return formatMultiplier(nested);
+  const direct = str(row['billing_multiplier']) ?? str(row['multiplier'])
+    ?? (billing === undefined ? undefined : str(billing['multiplier']));
+  if (direct !== undefined) {
+    // 数字串与数字走同一归一化：否则同值不同形（'0.755' 出 x0.755、0.755 出 x0.76）。
+    const asNumber = Number(direct);
+    if (Number.isFinite(asNumber) && asNumber >= 0) return formatMultiplier(asNumber);
+    return direct.startsWith('x') ? direct : `x${direct}`;
+  }
   return '';
 }
 
-/** 取促销文案；只认结构里明确带时间窗或文案的字段。 */
+/** 取 `billing_discounts` 里的条目对象（非对象条目直接忽略）。 */
+function discountEntries(row: Record<string, unknown>): Record<string, unknown>[] {
+  const list = row['billing_discounts'];
+  if (!Array.isArray(list)) return [];
+  return list.map((entry) => obj(entry)).filter((entry): entry is Record<string, unknown> => entry !== undefined);
+}
+
+/**
+ * 取促销文案。上游字段是 `billing_status_note`（协议 §4.2，如「限时折扣」）。
+ *
+ * 促销带时间窗，而目录一次抓取要展示数小时：`billing_status_note` 可能是过期
+ * 促销的残留（协议 §4.2 的 isRateUnknown 正是这种形态）。上游用
+ * `billing_discounts[].active` 声明进行中的折扣，所以明细存在、却没有任何
+ * active 条目时不取 note —— 否则会挂一个没有对应折扣的徽章。参考实现 CONNECT
+ * 是把明细保留到展示层按 now 重新推导（PROTOCOL.md:705），这里在解析期做保守
+ * 收敛。明细缺省或为空数组时没有可对照的依据，note 是唯一信号，照取。
+ */
 function promoOf(row: Record<string, unknown>): string | undefined {
-  const direct = str(row['promotion']) ?? str(row['promo_label']) ?? str(row['discount_label']);
+  const discounts = discountEntries(row);
+  if (discounts.length > 0 && !discounts.some((entry) => entry['active'] === true)) return undefined;
+  const direct = str(row['billing_status_note'])
+    ?? str(row['promotion']) ?? str(row['promo_label']) ?? str(row['discount_label']);
   if (direct !== undefined) return direct;
   const promo = obj(row['promotion_info']);
   return promo === undefined ? undefined : str(promo['label']) ?? str(promo['title']);
@@ -236,6 +336,7 @@ function parseRow(raw: unknown): CatalogModel | undefined {
     multiplier: multiplierOf(row),
     ...(promo === undefined ? {} : { promo }),
     reasoning: false,
+    effortLevels: [],
     hidden,
   };
 }
@@ -288,6 +389,33 @@ export function parseCatalog(payload: unknown, now: number = Date.now()): Catalo
     throw new RaccoonError({ code: 'invalid-response', message: '小浣熊返回的模型目录为空' });
   }
   return { models, fetchedAtMs: now, source: 'live' };
+}
+
+/**
+ * 把一次思考强度探测结论应用到一条目录行。
+ *
+ * `validating` 且至少接受一个档位 → 打开档位控件并记录档位；其余形态
+ * （non-validating、unknown）一律不提供档位 —— 探测花积分，结论是实测的，
+ * 不凭经验补档位。
+ *
+ * @param model - 目录行。
+ * @param result - 探测结论。
+ * @returns 应用后的新目录行（不改输入）。
+ */
+export function applyEffortProbe(model: CatalogModel, result: EffortProbeResult): CatalogModel {
+  if (result.validation !== 'validating' || result.efforts.length === 0) {
+    // unknown 不写 validation（保持「未探测」的缺省）；non-validating 与
+    // validating 但零档位都写结论，界面才能区分「不校验」与「未探测」。
+    if (result.validation === 'unknown') {
+      // 必须显式丢弃：模型此前可能带过 validating 结论，缓存过期重探撞上暂态
+      // unknown 时，若展开保留旧 effortValidation，界面会把「未测出」显示成
+      // 「无可用档位」，与真相（本轮没测出）相悖。
+      const { effortValidation: _stale, ...rest } = model;
+      return { ...rest, reasoning: false, effortLevels: [] };
+    }
+    return { ...model, reasoning: false, effortLevels: [], effortValidation: result.validation };
+  }
+  return { ...model, reasoning: true, effortLevels: [...result.efforts], effortValidation: 'validating' };
 }
 
 /**

@@ -172,12 +172,24 @@
     modelVision: '识图',
     modelHidden: '未公开',
     modelReasoning: '推理',
+    effortLevels: '档位 {levels}',
+    effortUnknown: '未探测',
+    effortNotValidated: '不校验档位',
+    effortNoLevels: '无可用档位',
     colMultiplier: '倍率',
     colPromo: '促销',
     colContext: '上下文',
+    colEffort: '思考档位',
     modelsKeepOne: '至少要留一个模型，最后一个不能被取消勾选。',
     catalogError: '目录读取失败：{message}',
     modelsFetchedAt: '更新于 {time}',
+    probeEffort: '探测思考强度',
+    probeEffortTitle: '逐个模型发最小请求，实测上游是否真正执行 reasoning_effort（会花少量积分，结论缓存 14 天）',
+    probeEffortSummary: '探测完成：{summary}',
+    probeEffortValidating: '支持档位 {levels}',
+    probeEffortNonValidating: '不校验档位',
+    probeEffortUnknown: '未测出',
+    probeEffortCached: '（缓存）',
     sourceLive: '实时',
     sourceSaved: '缓存',
     sourceBuiltin: '内置兜底',
@@ -363,12 +375,24 @@
     modelVision: 'Vision',
     modelHidden: 'Unpublished',
     modelReasoning: 'Reasoning',
+    effortLevels: 'Levels {levels}',
+    effortUnknown: 'Not probed',
+    effortNotValidated: 'Field not validated',
+    effortNoLevels: 'No levels offered',
     colMultiplier: 'Rate',
     colPromo: 'Promo',
     colContext: 'Context',
+    colEffort: 'Thinking',
     modelsKeepOne: 'Keep at least one model; the last one cannot be unchecked.',
     catalogError: 'Catalog read failed: {message}',
     modelsFetchedAt: 'Updated {time}',
+    probeEffort: 'Probe thinking levels',
+    probeEffortTitle: 'Sends a minimal request per model to measure whether the upstream actually honors reasoning_effort (costs a little credit; cached for 14 days)',
+    probeEffortSummary: 'Probe done: {summary}',
+    probeEffortValidating: 'Levels {levels}',
+    probeEffortNonValidating: 'Field not validated',
+    probeEffortUnknown: 'Not determined',
+    probeEffortCached: ' (cached)',
     sourceLive: 'live',
     sourceSaved: 'cached',
     sourceBuiltin: 'built-in fallback',
@@ -573,6 +597,35 @@
         if (code === 'rejected') return 'probeRejected';
         if (code === 'failed') return 'probeFailed';
         return 'probeUnknown';
+      }
+
+      /**
+       * 思考强度探测的验证结论 → 文案键。
+       *
+       * `validating` 时档位列表通过 `t()` 的参数拼接进文案；`non-validating`
+       * 表示网关不校验该字段（没有假阳性，但也不给档位控件）；`unknown`
+       * 是沉默作废。
+       */
+      function effortValidationKey(validation) {
+        if (validation === 'validating') return 'probeEffortValidating';
+        if (validation === 'non-validating') return 'probeEffortNonValidating';
+        return 'probeEffortUnknown';
+      }
+
+      /**
+       * 模型行的「思考档位」单元格内容。
+       *
+       * 四态：有档位 → 档位徽章；non-validating → 不校验档位；
+       * validating 但零档位 → 无可用档位；其余（未探测/unknown）→ 未探测。
+       */
+      function effortCell(t, model) {
+        if (model === undefined || model === null) return h('span', { className: 'dsr-muted' }, t('effortUnknown'));
+        if (Array.isArray(model.effortLevels) && model.effortLevels.length > 0) {
+          return h(Badge, null, t('effortLevels', { levels: model.effortLevels.join(' / ') }));
+        }
+        if (model.effortValidation === 'non-validating') return h(Badge, null, t('effortNotValidated'));
+        if (model.effortValidation === 'validating') return h(Badge, null, t('effortNoLevels'));
+        return h('span', { className: 'dsr-muted' }, t('effortUnknown'));
       }
 
       /** 账号来源码 → 文案键（`source`：desktop | web | qr | import）。 */
@@ -1419,7 +1472,8 @@
                   ? h(Badge, null, model.promo)
                   : h('span', { className: 'dsr-muted' }, '—')
               ),
-              h('td', null, k === undefined ? h('span', { className: 'dsr-muted' }, '—') : t('modelContext', { k: k }))
+              h('td', null, k === undefined ? h('span', { className: 'dsr-muted' }, '—') : t('modelContext', { k: k })),
+              h('td', null, effortCell(t, model))
             );
           });
           body = h(
@@ -1437,7 +1491,8 @@
                   h('th', null, t('tabModels')),
                   h('th', null, t('colMultiplier')),
                   h('th', null, t('colPromo')),
-                  h('th', null, t('colContext'))
+                  h('th', null, t('colContext')),
+                  h('th', null, t('colEffort'))
                 )
               ),
               h('tbody', null, rows)
@@ -1481,7 +1536,27 @@
                       return '';
                     });
                   }
-                }, t('refresh'))
+                }, t('refresh')),
+                h(Button, {
+                  disabled: busy,
+                  title: t('probeEffortTitle'),
+                  onClick: function () {
+                    void perform('probe-effort', {}, function (result) {
+                      var results = result === undefined || result === null ? undefined : result.results;
+                      if (!Array.isArray(results) || results.length === 0) return '';
+                      var parts = results.map(function (item) {
+                        if (item === null || typeof item !== 'object') return '';
+                        var label = t(effortValidationKey(item.validation), { levels: Array.isArray(item.efforts) ? item.efforts.join(' / ') : '' });
+                        // 命中缓存的项标注出来：用户能看出这次没花积分重测，
+                        // 而不是以为每个模型都重新打了上游。
+                        var cachedTag = item.cached === true ? t('probeEffortCached') : '';
+                        var head = typeof item.modelId === 'string' && item.modelId !== '' ? item.modelId + '：' : '';
+                        return head + label + cachedTag;
+                      });
+                      return t('probeEffortSummary', { summary: parts.join('；') });
+                    });
+                  }
+                }, t('probeEffort'))
               )
             },
             catalog === undefined
