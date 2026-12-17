@@ -1,20 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
 import { createRuntime, type Runtime } from '../src/host/runtime.ts';
-import { parseCatalog } from '../src/protocol/catalog.ts';
-import type { Catalog } from '../src/protocol/catalog.ts';
-import type { ProbeAttempt } from '../src/protocol/effort.ts';
+import { parseCatalog, type Catalog, type CatalogModel } from '../src/protocol/catalog.ts';
 import { DEFAULT_STATE, type PluginState } from '../src/state.ts';
 import type { RaccoonClient } from '../src/protocol/client.ts';
 import type { StoredAccount, Vault } from '../src/credentials/vault.ts';
 import type { Accounts } from '../src/host/accounts.ts';
 import type { DesktopProbe } from '../src/credentials/desktop.ts';
-import type { LoginManager } from '../src/host/login.ts';
-import type { CheckinResult } from '../src/host/status.ts';
 
 const NOW = 1_760_000_000_000;
 
@@ -46,7 +39,7 @@ function fakeVault(account: StoredAccount): Vault {
   };
 }
 
-/** 内存版 Accounts：只实现探测链路用到的部分，其余给保守默认。 */
+/** 内存版 Accounts：只实现运行时用到的部分。 */
 function fakeAccounts(account: StoredAccount): Accounts {
   const noDesktop: DesktopProbe = { outcome: 'missing', message: 'no desktop', atMs: NOW };
   return {
@@ -65,229 +58,143 @@ function fakeAccounts(account: StoredAccount): Accounts {
   };
 }
 
-/** 假客户端：fetchCatalog 读一个可替换的目录句柄；probeEffort 按脚本依次返回。 */
-function fakeClient(input: {
-  catalog: Catalog;
-  probeScript: readonly ProbeAttempt[];
-}): { client: RaccoonClient; probeCalls: { current: number }; setCatalog: (next: Catalog) => void } {
-  let probeCall = 0;
-  const probeCalls = { current: 0 };
-  let catalog = input.catalog;
-  const setCatalog = (next: Catalog): void => { catalog = next; };
-  const client: RaccoonClient = {
-    async fetchCatalog() { return catalog; },
-    async fetchBalance() { throw new Error('unused'); },
-    async chatStream() { throw new Error('unused'); },
-    async probeEffort() {
-      probeCalls.current += 1;
-      const next = input.probeScript[probeCall];
-      probeCall += 1;
-      return next ?? { accepted: false, refusal: false };
-    },
-    async startQr() { throw new Error('unused'); },
-    async pollQr() { throw new Error('unused'); },
-    qrContent: () => '',
-    async exchangeAuthorizationCode() { throw new Error('unused'); },
-    async fetchUserInfo() { return {}; },
-    async confirmIamSession() { return undefined; },
-    async prepareDailyClaim() { throw new Error('unused'); },
-    async claimDailyPoints() { throw new Error('unused'); },
-  };
-  return { client, probeCalls, setCatalog };
-}
-
-/** 一次探测全部档位都被接受的脚本（baseline + sentinel 拒绝 + 三档接受）。 */
-const ALL_ACCEPTED: ProbeAttempt[] = [
-  { accepted: true, refusal: false },
-  { accepted: false, refusal: true },
-  { accepted: true, refusal: false },
-  { accepted: true, refusal: false },
-  { accepted: true, refusal: false },
-];
-
-/** 造运行时；探测缓存落在临时目录。 */
-async function harness(input: {
-  probeScript: readonly ProbeAttempt[];
-  catalogRows?: unknown[];
-}): Promise<{
+/** 造运行时；目录可替换，`onCatalog` 的每次推送都记下来。 */
+async function harness(input: { rows?: unknown[] } = {}): Promise<{
   runtime: Runtime;
-  probeCalls: { current: number };
-  probePath: string;
-  warnings: string[];
+  pushed: CatalogModel[][];
+  state: () => PluginState;
   setCatalog: (rows: unknown[]) => void;
-  dispose: () => void;
 }> {
   const account = storedAccount('key1');
-  const catalog = parseCatalog(
-    { code: 0, data: { categories: [{ models: input.catalogRows ?? [{ model_name: 'glm-5-3' }] }] } },
+  let catalog: Catalog = parseCatalog(
+    { code: 0, data: { categories: [{ models: input.rows ?? [{ model_name: 'glm-5-3' }] }] } },
     NOW,
   );
-  const { client, probeCalls, setCatalog } = fakeClient({ catalog, probeScript: input.probeScript });
-  const dir = await mkdtemp(join(tmpdir(), 'raccoon-probe-rt-'));
-  const probePath = join(dir, 'probe.json');
   let state: PluginState = { ...DEFAULT_STATE };
-  const warnings: string[] = [];
+  const pushed: CatalogModel[][] = [];
   const runtime = createRuntime({
     vault: fakeVault(account),
     accounts: fakeAccounts(account),
-    client,
+    client: { async fetchCatalog() { return catalog; } } as unknown as RaccoonClient,
     state: () => state,
     saveState: async (patch) => {
       state = { ...state, ...patch };
       return state;
     },
     config: () => ({ enabled: true, reuseDesktop: false }),
-    warn: (message) => { warnings.push(message); },
+    warn: () => undefined,
     openBrowser: () => true,
     now: () => NOW,
-    probeCachePath: () => probePath,
+    onCatalog: (models) => { pushed.push([...models]); },
   });
   await runtime.warm();
   return {
     runtime,
-    probeCalls,
-    probePath,
-    warnings,
-    setCatalog: (rows: unknown[]) =>
-      setCatalog(parseCatalog({ code: 0, data: { categories: [{ models: rows }] } }, NOW)),
-    dispose: () => runtime.dispose(),
+    pushed,
+    state: () => state,
+    setCatalog: (rows) => {
+      catalog = parseCatalog({ code: 0, data: { categories: [{ models: rows }] } }, NOW);
+    },
   };
 }
 
-test('probe-effort：探测全部通过 → 目录行回填档位，reasoning 打开', async () => {
-  const h = await harness({ probeScript: ALL_ACCEPTED });
+test('settings：勾选档位 → 目录出口带档位，adapter 收到的也是同一份', async () => {
+  const h = await harness();
   try {
-    const result = (await h.runtime.run('probe-effort', {})) as {
-      ok: boolean;
-      accountId: string;
-      results: Array<{ modelId: string; validation: string; efforts: string[]; cached: boolean }>;
-    };
+    const result = (await h.runtime.run('settings', {
+      patch: { effortLevelsByModel: { 'glm-5-3': ['high', 'low'] } },
+    })) as { ok: boolean; status: { catalog: { models: Array<{ id: string; reasoning: boolean; effortLevels: string[] }> } } };
     assert.equal(result.ok, true);
-    assert.equal(result.results[0]?.validation, 'validating');
-    assert.deepEqual(result.results[0]?.efforts, ['low', 'medium', 'high']);
-    assert.equal(result.results[0]?.cached, false, '首次探测不命中缓存');
+    assert.deepEqual(h.state().effortLevelsByModel, { 'glm-5-3': ['low', 'high'] }, '宿主按固定顺序收敛后落状态');
 
     const model = h.runtime.catalog()[0]!;
-    assert.equal(model.reasoning, true, '探测通过后开关打开');
-    assert.deepEqual(model.effortLevels, ['low', 'medium', 'high'], '目录回填档位');
+    assert.equal(model.reasoning, true, '勾了档位就打开档位控件');
+    assert.deepEqual(model.effortLevels, ['low', 'high'], '目录出口带出手动档位');
+
+    const last = h.pushed[h.pushed.length - 1]!;
+    assert.deepEqual(last[0]?.effortLevels, ['low', 'high'], 'onCatalog 推送的必须也是同一份（adapter 靠它重建）');
+    assert.deepEqual(result.status.catalog.models[0]?.effortLevels, ['low', 'high'], '状态文档同样带出档位');
   } finally {
-    h.dispose();
+    h.runtime.dispose();
   }
 });
 
-test('probe-effort：再次触发命中缓存，不再花积分重测', async () => {
-  const h = await harness({ probeScript: ALL_ACCEPTED });
+test('settings：取消全部档位 → 回到没有档位控件', async () => {
+  const h = await harness();
   try {
-    await h.runtime.run('probe-effort', {});
-    const callsAfterFirst = h.probeCalls.current;
-    assert.equal(callsAfterFirst, 5, '首次探测发了 5 次请求');
+    await h.runtime.run('settings', { patch: { effortLevelsByModel: { 'glm-5-3': ['low'] } } });
+    assert.equal(h.runtime.catalog()[0]?.reasoning, true);
 
-    const second = (await h.runtime.run('probe-effort', {})) as {
-      results: Array<{ validation: string; cached: boolean }>;
-    };
-    assert.equal(h.probeCalls.current, callsAfterFirst, '命中缓存后不再发探测请求');
-    assert.equal(second.results[0]?.cached, true);
-    assert.equal(second.results[0]?.validation, 'validating');
-  } finally {
-    h.dispose();
-  }
-});
-
-test('probe-effort：探测为 non-validating → 不提供档位', async () => {
-  const script: ProbeAttempt[] = [
-    { accepted: true, refusal: false },
-    { accepted: true, refusal: false }, // sentinel 被接受
-  ];
-  const h = await harness({ probeScript: script });
-  try {
-    const result = (await h.runtime.run('probe-effort', {})) as {
-      results: Array<{ validation: string; efforts: string[] }>;
-    };
-    assert.equal(result.results[0]?.validation, 'non-validating');
-    assert.deepEqual(result.results[0]?.efforts, []);
-
+    await h.runtime.run('settings', { patch: { effortLevelsByModel: {} } });
     const model = h.runtime.catalog()[0]!;
-    assert.equal(model.reasoning, false, 'non-validating 时开关关闭');
+    assert.equal(model.reasoning, false, '全部取消后不再给档位控件');
     assert.deepEqual(model.effortLevels, []);
   } finally {
-    h.dispose();
+    h.runtime.dispose();
   }
 });
 
-test('probe-effort：modelIds 指定模型 → 只探测指定的，目录里的其余模型不动', async () => {
-  const h = await harness({
-    probeScript: ALL_ACCEPTED,
-    catalogRows: [{ model_name: 'glm-5-3' }, { model_name: 'kimi-k3' }],
-  });
+test('settings：非法档位被过滤，空数组条目被丢弃', async () => {
+  const h = await harness();
   try {
-    const result = (await h.runtime.run('probe-effort', { modelIds: ['glm-5-3', 'not-exist'] })) as {
-      results: Array<{ modelId: string; validation: string; efforts: string[]; cached: boolean }>;
-    };
-    assert.equal(h.probeCalls.current, 5, '只探测指定的一个模型（5 次请求），其余不发');
-
-    const glm = result.results.find((item) => item.modelId === 'glm-5-3')!;
-    assert.equal(glm.validation, 'validating');
-    assert.deepEqual(glm.efforts, ['low', 'medium', 'high']);
-
-    // 目录里不存在的 id：如实记 unknown，不抛错、不编造结果。
-    const missing = result.results.find((item) => item.modelId === 'not-exist')!;
-    assert.equal(missing.validation, 'unknown');
-    assert.deepEqual(missing.efforts, []);
-    assert.equal(missing.cached, false);
-
-    // 未指定的模型完全不受影响：没有档位，也没有验证结论。
-    const kimi = h.runtime.catalog().find((model) => model.id === 'kimi-k3')!;
-    assert.equal(kimi.reasoning, false);
-    assert.deepEqual(kimi.effortLevels, []);
-    assert.equal(kimi.effortValidation, undefined);
+    await h.runtime.run('settings', {
+      patch: { effortLevelsByModel: { 'glm-5-3': ['bogus', 'medium'], 'kimi-k3': [] } },
+    });
+    assert.deepEqual(h.state().effortLevelsByModel, { 'glm-5-3': ['medium'] }, '只留认识的档位，空条目不留');
   } finally {
-    h.dispose();
+    h.runtime.dispose();
   }
 });
 
-test('probe-effort：暂态 unknown 不落缓存（一次抖动不冻结 14 天）', async () => {
-  // 第一次探测：baseline 即沉默 → unknown。unknown 不落盘，否则一次网络抖动
-  // 会把「未探测」冻结 14 天，后面的重测全部命中陈旧的 unknown。
-  const script: ProbeAttempt[] = [
-    { accepted: false, refusal: false },
-    ...ALL_ACCEPTED,
-  ];
-  const h = await harness({ probeScript: script });
+test('settings：effortLevelsByModel 不是对象 → bad-request，且不改状态', async () => {
+  const h = await harness();
   try {
-    const first = (await h.runtime.run('probe-effort', {})) as {
-      results: Array<{ validation: string; cached: boolean }>;
-    };
-    assert.equal(first.results[0]?.validation, 'unknown');
-    assert.equal(h.probeCalls.current, 1, 'baseline 沉默即停止，只发了 1 次请求');
-
-    // 第二次探测（同一脚本继续）：这次走完整流程，不应命中任何缓存。
-    const second = (await h.runtime.run('probe-effort', {})) as {
-      results: Array<{ validation: string; efforts: string[]; cached: boolean }>;
-    };
-    assert.equal(second.results[0]?.validation, 'validating', 'unknown 未落缓存，重测正常进行');
-    assert.equal(second.results[0]?.cached, false);
-    assert.deepEqual(second.results[0]?.efforts, ['low', 'medium', 'high']);
+    for (const bad of ['oops', ['low'], 42, null]) {
+      await assert.rejects(
+        () => h.runtime.run('settings', { patch: { effortLevelsByModel: bad } }),
+        /effortLevelsByModel 必须是/,
+        `${JSON.stringify(bad)} 必须被明确拒绝，不能当成「清空」静默处理`,
+      );
+    }
+    assert.deepEqual(h.state().effortLevelsByModel, {}, '被拒绝的请求不该写状态');
   } finally {
-    h.dispose();
+    h.runtime.dispose();
   }
 });
 
-test('probe-effort：目录刷新后从缓存回填档位（不触发探测）', async () => {
-  const h = await harness({ probeScript: ALL_ACCEPTED });
+test('refresh：重新拉目录后手动勾选仍然生效（档位不随目录刷新丢失）', async () => {
+  const h = await harness();
   try {
-    await h.runtime.run('probe-effort', {});
-    const callsAfterProbe = h.probeCalls.current;
-
-    // 上游换了目录（行仍存在、能力字段未变）：refresh 后应从缓存回填，
-    // 而不是因为缓存未命中重新探测。
+    await h.runtime.run('settings', { patch: { effortLevelsByModel: { 'glm-5-3': ['low', 'high'] } } });
     h.setCatalog([{ model_name: 'glm-5-3' }]);
     await h.runtime.run('refresh', { force: true });
-
-    assert.equal(h.probeCalls.current, callsAfterProbe, '刷新目录不触发探测请求');
     const model = h.runtime.catalog()[0]!;
-    assert.equal(model.reasoning, true, '刷新后档位开关从缓存回填');
-    assert.deepEqual(model.effortLevels, ['low', 'medium', 'high'], '刷新后档位列表从缓存回填');
+    assert.deepEqual(model.effortLevels, ['low', 'high'], '刷新目录后仍按用户选择应用');
   } finally {
-    h.dispose();
+    h.runtime.dispose();
+  }
+});
+
+test('目录出口：只给勾选的模型加档位，其余模型保持默认', async () => {
+  const h = await harness({ rows: [{ model_name: 'glm-5-3' }, { model_name: 'kimi-k3' }] });
+  try {
+    await h.runtime.run('settings', { patch: { effortLevelsByModel: { 'glm-5-3': ['high'] } } });
+    const byId = new Map(h.runtime.catalog().map((model) => [model.id, model]));
+    assert.deepEqual(byId.get('glm-5-3')?.effortLevels, ['high']);
+    assert.equal(byId.get('kimi-k3')?.reasoning, false, '没勾的模型不受影响');
+    assert.deepEqual(byId.get('kimi-k3')?.effortLevels, []);
+  } finally {
+    h.runtime.dispose();
+  }
+});
+
+test('settings：不在目录里的模型条目保留在状态里（整份写回不该抹掉别处）', async () => {
+  const h = await harness();
+  try {
+    await h.runtime.run('settings', { patch: { effortLevelsByModel: { 'not-in-catalog': ['low'] } } });
+    assert.deepEqual(h.state().effortLevelsByModel, { 'not-in-catalog': ['low'] }, '状态存整份表，目录上没有的 id 也保留');
+    assert.equal(h.runtime.catalog()[0]?.reasoning, false, '匹配不上目录行时不影响其它模型');
+  } finally {
+    h.runtime.dispose();
   }
 });

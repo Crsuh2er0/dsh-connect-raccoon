@@ -1,5 +1,5 @@
 /**
- * 17 个动作的**活体巡检**：对着一台跑起来的 DSH 逐个调一遍，看谁在接口边界上炸。
+ * 16 个动作的**活体巡检**：对着一台跑起来的 DSH 逐个调一遍，看谁在接口边界上炸。
  *
  * 为什么需要：`check-actions.mjs` 证明两端名字对得上，但「名字对得上」不等于
  * 「调了就没事」—— 参数类型、状态迁移、错误码都要真跑一次才知道。此前 14 个动作
@@ -8,11 +8,10 @@
  * 巡检原则：
  * - **只做可逆操作**：登录类、设置类都会在结束时恢复原状；
  * - **破坏性动作只打不删**：`remove-account` 用不存在的 id 调，验证它回错而不是回 ok；
- * - **花钱的动作不碰**：`checkin` / `test-account` / `probe-effort` 会真实消耗积分，
- *   只在有账号时才试一次，且 `checkin` / `probe-effort` 默认跳过（`--with-checkin`
- *   / `--with-probe` 显式开启）。
+ * - **花钱的动作不碰**：`checkin` / `test-account` 会真实消耗积分，
+ *   只在有账号时才试一次，且 `checkin` 默认跳过（`--with-checkin` 显式开启）。
  *
- * 用法：`node scripts/probe-actions.mjs [--url http://127.0.0.1:<端口>] [--with-checkin] [--with-probe]`（不给则自动探测）
+ * 用法：`node scripts/probe-actions.mjs [--url http://127.0.0.1:<端口>] [--with-checkin]`（不给则自动探测）
  */
 
 import { readFileSync, statSync } from 'node:fs';
@@ -26,7 +25,6 @@ const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
 const args = process.argv.slice(2);
 const urlArg = args.includes('--url') ? args[args.indexOf('--url') + 1] : undefined;
 const withCheckin = args.includes('--with-checkin');
-const withProbe = args.includes('--with-probe');
 const base = await resolveGuiBase({ pluginName: pkg.name, args });
 const ACTION = `${base}/plugins/${pkg.name}/action`;
 const STATUS = `${base}/plugins/${pkg.name}/status`;
@@ -237,7 +235,7 @@ else if (before.desktop?.detected === false) {
 const after = await status();
 const accounts = after.accounts ?? [];
 if (accounts.length === 0) {
-  steps.push('没有账号，跳过 test-account / checkin / probe-effort / export-accounts / import-accounts（不凭空造账号）');
+  steps.push('没有账号，跳过 test-account / checkin / export-accounts / import-accounts（不凭空造账号）');
   // 导出仍应能调：没有账号时导出空集合，不该报错。
   const emptyExport = await act('export-accounts', { accountIds: [] });
   if (emptyExport.json?.ok !== true) problems.push(`export-accounts 空集合应成功，实际 ${JSON.stringify(emptyExport.json).slice(0, 160)}`);
@@ -263,13 +261,6 @@ if (accounts.length === 0) {
     steps.push('跳过 checkin（会消耗真实积分；用 --with-checkin 显式开启）');
   }
 
-  if (withProbe) {
-    const probe = await act('probe-effort', {});
-    if (probe.json?.ok !== true) problems.push(`probe-effort 失败：${JSON.stringify(probe.json).slice(0, 160)}`);
-    else steps.push(`probe-effort 探测 ${String(probe.json.results?.length ?? 0)} 个模型（会消耗积分，仅在 --with-probe 时跑）✓`);
-  } else {
-    steps.push('跳过 probe-effort（会消耗真实积分；用 --with-probe 显式开启）');
-  }
 }
 
 // ── 7. 收尾：把会话清干净，别让插件停在 error/waiting 相位 ───────────────
@@ -283,5 +274,5 @@ if (problems.length > 0) {
   for (const problem of problems) console.error(`  - ${problem}`);
   process.exitCode = 1;
 } else {
-  console.log(`\n动作活体巡检通过：17 个动作在真实宿主上都能按契约回应。`);
+  console.log(`\n动作活体巡检通过：16 个动作在真实宿主上都能按契约回应。`);
 }

@@ -119,8 +119,7 @@
         "multiplier": "x0.00",
         "promo": "限免一个月",           // 没有活动时为 null
         "reasoning": false,
-        "effortLevels": [],             // 探测确认的思考档位；未探测或为空
-        "effortValidation": null,      // validating | non-validating | null（区分「不校验」与「未探测」）
+        "effortLevels": [],             // 手动勾选要展示的思考档位；空 = 不提供档位控件
         "enabled": true                 // 用户是否启用（禁用名单之外的全部为 true）
       }
     ]
@@ -155,6 +154,7 @@
     "pollIntervalMs": 60000,
     "autoCheckin": false,
     "lastAutoCheckinDay": "",       // 北京时间 YYYY-MM-DD；宿主维护，浏览器不可写
+    "effortLevelsByModel": {},       // 模型 id → 手动勾选的档位（整份写回；空数组条目不存）
     "reuseDesktop": true
   }
 }
@@ -176,6 +176,9 @@
 6. 自动补领只在 `source=auto` 时进行；用户在此期间手动点「批量签到」或「领取积分」时，
    手动弹层抢占验证码，自动补领让位。手动批次会把 `source` 改成 `manual`，因此当天剩余
    账号不再自动补领，需要用户在「账号池」tab 手动领取。
+7. `state.effortLevelsByModel` 是「模型 id → 要展示的思考档位」的整份表：浏览器每次
+   写回完整表（含当前列表之外的条目），宿主只保留认识的档位、按固定顺序去重并丢弃
+   空数组条目。它只决定选择器展示哪些档位，不声明上游真的支持它们。
 
 ---
 
@@ -194,7 +197,6 @@
 | `members` | `{ids: string[]}` | 设置池成员名单 | `{ok, status}` |
 | `settings` | `{patch: {...}}` | 改插件状态 | `{ok, status}` |
 | `test-account` | `{accountId: string, modelId?: string}` | 发一次真实体积探测（**花钱**） | `{ok, probe}` |
-| `probe-effort` | `{modelIds?: string[]}` | 逐模型探测思考强度（**花钱**，结论按账号+目录行指纹缓存 14 天） | `{ok, accountId, results}`；results 每项为 `{modelId, validation, efforts, cached}`（validation：`validating`/`non-validating`/`unknown`；cached：是否命中缓存未重测） |
 | `checkin` | `{accountIds?: string[]}` | 给指定/勾选账号逐个领取每日积分（只调 `prepare` 检查可领资格，**不写账号**；需要人机验证的账号返回 `captcha-required`） | `{ok, results}` |
 | `checkin-prepare` | `{accountId: string}` | 为单个账号申请今日领取资格（不写账号；宿主已有未过期的领取凭证时直接复用，否则才调 `prepare`；凭证留在宿主，不进页面） | 成功 `{ok: true, result}`；失败 `{ok: false, error, result}`；result 为 `{accountId, outcome, message, points?, code?, retry?}`，outcome：`ready`/`already`/`unsupported`/`failed`/`cancelled` |
 | `checkin-claim` | `{accountId: string, captchaParam: string}` | 带上阿里云验证码结果完成领取（**写操作**：宿主用自己暂存的 claim_token 调 `daily-claim`） | 成功 `{ok: true, result}`；失败 `{ok: false, error, result}`；result 为 `CheckinResult`（成功时含 `grantedPoints`/`availablePoints`） |

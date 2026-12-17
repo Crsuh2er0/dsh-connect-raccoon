@@ -16,7 +16,6 @@ import {
   SITE_ORIGIN,
 } from '../constants.ts';
 import { parseCatalog, type Catalog } from './catalog.ts';
-import { REFUSAL_PHRASES, type ProbeAttempt } from './effort.ts';
 import { RaccoonError, claimStatusError, classifyThrown, classifyUpstream } from './errors.ts';
 
 /**
@@ -130,20 +129,6 @@ export interface RaccoonClient {
   fetchCatalog(accessToken: string, signal?: AbortSignal): Promise<Catalog>;
   fetchBalance(accessToken: string, signal?: AbortSignal): Promise<Balance>;
   chatStream(input: { accessToken: string; body: unknown; signal?: AbortSignal }): Promise<Response>;
-  /**
-   * 发一次思考强度探测请求，返回归一化的判定。
-   *
-   * 请求是**最小花费**的：`stream: true` + `max_tokens: 1`，读完首帧就断，
-   * 绝不 drain 完整回复（上游按生成计费，等完整答案等于穿着实验服的付费补全）。
-   *
-   * @param input.effort - 要探测的档位；传 undefined 表示 baseline（不携带）。
-   */
-  probeEffort(input: {
-    accessToken: string;
-    model: string;
-    effort?: string;
-    signal?: AbortSignal;
-  }): Promise<ProbeAttempt>;
   startQr(): Promise<QrSession>;
   pollQr(code: string): Promise<QrPoll>;
   qrContent(session: QrSession): string;
@@ -199,39 +184,6 @@ function str(value: unknown): string | undefined {
 function num(value: unknown): number | undefined {
   const number = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
   return Number.isFinite(number) ? number : undefined;
-}
-
-/**
- * 读流式响应，判断「流式是否真的开始」：出现第一帧 `data:` 即算开始，随即取消。
- *
- * **绝不 drain 完整回复**：上游按生成计费，探测等完整答案是在为一次付费补全
- * 付账。判定标准是「200 且流式开始」，光有状态码不够。
- *
- * **读流异常一律算沉默**（返回 false）：超时、断连都会让 `reader.read()`
- * 抛错，这与「收到帧后再断流」在 HTTP 层面无法区分，而把异常判成「流式开始」
- * 会让一个超时的 sentinel 被当成「上游不校验该字段」，把本可用的档位功能
- * 错误地缓存为 non-validating 两周。宁可作废重测，也不从异常里猜。
- */
-async function streamingBegan(response: Response): Promise<boolean> {
-  const body = response.body;
-  if (body === null) return false;
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  // 累积解码缓冲：SSE 帧可能被任意切分（首块只有 "da"），逐块独立测试
-  // 会把完整帧拆成两段都匹配不上，最终误判为沉默。
-  let buffer = '';
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) return false;
-      buffer += decoder.decode(value, { stream: true });
-      if (/data:\s*(\[DONE\]|.{1,})/u.test(buffer)) return true;
-    }
-  } catch {
-    return false;
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
 }
 
 /** 200 响应里的业务错误码 → RaccoonError；成功返回 undefined。 */
@@ -326,38 +278,6 @@ export function createRaccoonClient(options: RaccoonClientOptions = {}): Raccoon
         parsed = undefined;
       }
       throw classifyUpstream({ status: response.status, payload: parsed });
-    },
-
-    async probeEffort(input) {
-      const body = {
-        model: input.model,
-        messages: [{ role: 'user', content: 'ping' }],
-        stream: true,
-        max_tokens: 1,
-        ...(input.effort === undefined ? {} : { reasoning_effort: input.effort }),
-      };
-      let response: Response;
-      try {
-        response = await send({
-          url: `${endpoints.llm}/chat/completions`,
-          method: 'POST',
-          headers: identityHeaders(endpoints.site, input.accessToken),
-          body,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        });
-      } catch {
-        // 网络层失败（超时、断连）是沉默，不是拒绝：既不 accepted 也不 refusal，
-        // 由探测协议整体作废为 unknown，不猜。
-        return { accepted: false, refusal: false };
-      }
-      if (response.ok) return { accepted: await streamingBegan(response), refusal: false };
-      const text = await response.text().catch(() => '');
-      // 明确拒绝：400/422 是参数级拒绝；200 信封里的业务错误按拒绝词表识别。
-      const refusal =
-        response.status === 400 ||
-        response.status === 422 ||
-        REFUSAL_PHRASES.some((phrase) => text.includes(phrase));
-      return { accepted: false, refusal };
     },
 
     async startQr() {

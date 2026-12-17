@@ -72,7 +72,6 @@ await module.apply(fakeCtx, {
   reuseDesktop: false, // 测试机可能没装客户端：避免读真实家目录
   writeBackDesktop: false,
   warmOnStart: false, // 关键：不发热身请求
-  defaultReasoningEffort: '',
   maxFailoverAttempts: 3,
 });
 

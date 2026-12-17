@@ -20,7 +20,7 @@ import { dshHome, readState, writeState, type PluginState } from './state.ts';
 import { createVault } from './credentials/vault.ts';
 import { createRefresher, type Refresher } from './credentials/refresh.ts';
 import { createRaccoonClient, type RaccoonClient } from './protocol/client.ts';
-import { FALLBACK_CATALOG, type CatalogModel } from './protocol/catalog.ts';
+import { FALLBACK_CATALOG, visibleModels, withEffortSelection, type CatalogModel } from './protocol/catalog.ts';
 import { createAccounts } from './host/accounts.ts';
 import { createRuntime, type Runtime } from './host/runtime.ts';
 import { registerRoutes } from './host/routes.ts';
@@ -94,8 +94,18 @@ export async function apply(ctx: Context, rawConfig: RaccoonConfig): Promise<voi
   const refresher: Refresher = createRefresher({ warn, siteOrigin: config.siteOrigin });
   const accountState: { current: PluginState } = { current: await readState({ home }) };
 
-  /** 目录：先兜底，登录态可用后换成网关那份。 */
-  let catalog: CatalogModel[] = [...FALLBACK_CATALOG];
+  /**
+   * 目录：先兜底，登录态可用后换成网关那份。
+   *
+   * 兜底表也要过一遍本地的禁用/隐藏/手动档位选择：这些是纯本地偏好，
+   * 没有网络也该生效；否则刚启动（或 warmOnStart=false）时选择器里的档位
+   * 与设置页的勾选会对不上。
+   */
+  let catalog: CatalogModel[] = visibleModels(
+    withEffortSelection([...FALLBACK_CATALOG], accountState.current.effortLevelsByModel),
+    accountState.current.disabledModels,
+    { showHidden: accountState.current.showHiddenModels },
+  );
   let shim: ShimHandle | undefined;
   let runtime: Runtime | undefined;
   let adapter: ReturnType<typeof createRaccoonAdapter> | undefined;

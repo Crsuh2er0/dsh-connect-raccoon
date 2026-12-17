@@ -16,22 +16,12 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   FALLBACK_CATALOG,
-  applyEffortProbe,
   parseCatalog,
   visibleModels,
+  withEffortSelection,
   type Catalog,
   type CatalogModel,
 } from '../protocol/catalog.ts';
-import { probeEffort, type EffortProbeResult } from '../protocol/effort.ts';
-import {
-  fingerprintOf,
-  isDecisive,
-  lookup,
-  probeCachePath,
-  readProbeCache,
-  writeProbeCache,
-  type EffortProbeRecord,
-} from '../protocol/effort-store.ts';
 import { RaccoonError } from '../protocol/errors.ts';
 import type { RaccoonClient } from '../protocol/client.ts';
 import type { DesktopProbe } from '../credentials/desktop.ts';
@@ -41,7 +31,7 @@ import { pickAccount } from './pool.ts';
 import { beijingDay, msUntilNextBeijingDay } from './auto-checkin.ts';
 import { createLoginManager, type LoginManager, type LoginView } from './login.ts';
 import { buildStatus, type CheckinPreparation, type CheckinResult, type CheckinSource, type StatusDocument } from './status.ts';
-import type { PluginState } from '../state.ts';
+import { normalizeEffortLevelsByModel, type PluginState } from '../state.ts';
 import type { RaccoonAction } from './routes.ts';
 
 /** 自动签到定时器句柄的最小形状（Node 的 Timeout 有 unref；测试注入的可以是空对象）。 */
@@ -70,8 +60,6 @@ export interface RuntimeOptions {
   setTimer?: (callback: () => void, delayMs: number) => AutoCheckinTimer;
   /** 清定时器的实现（测试注入）；默认 `clearTimeout`。 */
   clearTimer?: (handle: AutoCheckinTimer) => void;
-  /** 探测结论缓存文件路径（测试注入）；默认 `~/.dsh/.raccoon-probe.json`。 */
-  probeCachePath?: () => string;
 }
 
 /** 运行时。 */
@@ -115,10 +103,6 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   /** 目录缓存；初始就是兜底表（选择器不能空着）。 */
   let catalog: Catalog = { models: [...FALLBACK_CATALOG], fetchedAtMs: 0, source: 'fallback' };
   let catalogError: string | null = null;
-  /** 探测结论缓存；进程内一份，写盘用 effort-store 的整份重写。 */
-  let probeRecords: EffortProbeRecord[] = [];
-  /** 缓存文件的加载是一次性异步操作；重复调用共享同一个 promise。 */
-  let probeCachePromise: Promise<EffortProbeRecord[]> | undefined;
   let desktopProbe: DesktopProbe | null = null;
   let lastFailover: FailoverRecord | null = null;
   let lastCheckin: { lastRunAtMs: number | null; results: CheckinResult[]; source: CheckinSource | null } = {
@@ -138,11 +122,22 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   /** 本进程已经尝试过的自动签到日期：saveState 失败时也不重复打上游。 */
   let autoCheckinAttemptDay = '';
 
+  /**
+   * 出口目录：上游目录 + 用户的手动档位 + 禁用/隐藏过滤。
+   *
+   * 只在这一处组合，是因为 adapter、模型发现与设置页三条路必须看到同一份结果；
+   * 任何一条单独拼都会漏掉其中一步（典型事故：设置页改了档位，选择器却没变）。
+   */
+  const modelsFor = (state: PluginState): CatalogModel[] =>
+    visibleModels(withEffortSelection(catalog.models, state.effortLevelsByModel), state.disabledModels, {
+      showHidden: state.showHiddenModels,
+    });
+
   /** 目录写入口：唯一一处更新缓存 + 通知 adapter。 */
   const setCatalog = (next: Catalog, error: string | null): void => {
     catalog = next;
     catalogError = error;
-    options.onCatalog?.(visibleModels(next.models, options.state().disabledModels, { showHidden: options.state().showHiddenModels }));
+    options.onCatalog?.(modelsFor(options.state()));
   };
 
   /** 拉一次目录；失败保留旧目录并记下原因（绝不清空）。 */
@@ -150,16 +145,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     if (accessToken === undefined) return;
     try {
       const live = await options.client.fetchCatalog(accessToken);
-      // 目录刷新后回填探测结论：缓存按「账号 + 目录行指纹」命中，指纹变了
-      // 自动作废重测；没有记录的行保持未探测（reasoning=false）。
-      const account = await anyUsableAccount();
-      const records = await loadProbeCache();
-      const models = live.models.map((model) => {
-        if (account === undefined) return model;
-        const hit = lookup(records, account.id, fingerprintOf(model), now());
-        return hit === undefined ? model : applyEffortProbe(model, hit.result);
-      });
-      setCatalog({ ...live, models }, null);
+      setCatalog(live, null);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       catalogError = message;
@@ -167,18 +153,6 @@ export function createRuntime(options: RuntimeOptions): Runtime {
       if (catalog.source === 'fallback') setCatalog({ ...catalog }, message);
       options.warn(`刷新模型目录失败（继续使用现有目录）：${message}`);
     }
-  };
-
-  /** 读取探测结论缓存（进程内只加载一次；读不到当空缓存，探测可以重跑）。 */
-  const loadProbeCache = async (): Promise<EffortProbeRecord[]> => {
-    if (probeCachePromise === undefined) {
-      const path = options.probeCachePath?.() ?? probeCachePath();
-      probeCachePromise = readProbeCache(path).then((records) => {
-        probeRecords = records;
-        return records;
-      });
-    }
-    return probeCachePromise;
   };
 
   /**
@@ -305,7 +279,9 @@ export function createRuntime(options: RuntimeOptions): Runtime {
         // 设置页要能看到并重新勾选已禁用的模型：这里只按 hidden 过滤，
         // 禁用状态由每行的 `enabled` 字段表达。模型选择器走 catalog()/onCatalog，
         // 那条路径仍然按 disabledModels 过滤。
-        models: visibleModels(catalog.models, [], { showHidden: state.showHiddenModels }),
+        models: visibleModels(withEffortSelection(catalog.models, state.effortLevelsByModel), [], {
+          showHidden: state.showHiddenModels,
+        }),
       },
       login: login.view(),
       checkin: lastCheckin,
@@ -364,7 +340,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
 
   return {
     login,
-    catalog: () => visibleModels(catalog.models, options.state().disabledModels, { showHidden: options.state().showHiddenModels }),
+    catalog: () => modelsFor(options.state()),
 
     async status() {
       // 状态读得快：目录过期时才在后台刷新，不阻塞这一次响应。
@@ -459,8 +435,15 @@ export function createRuntime(options: RuntimeOptions): Runtime {
           if (Array.isArray(record['enabledAccounts'])) {
             allowed.enabledAccounts = record['enabledAccounts'].filter((item): item is string => typeof item === 'string');
           }
+          const effortSelection = record['effortLevelsByModel'];
+          if (effortSelection !== undefined) {
+            if (effortSelection === null || typeof effortSelection !== 'object' || Array.isArray(effortSelection)) {
+              throw actionError('bad-request', 'effortLevelsByModel 必须是「模型 id → 档位数组」的对象');
+            }
+            allowed.effortLevelsByModel = normalizeEffortLevelsByModel(effortSelection);
+          }
           const next = await options.saveState(allowed);
-          options.onCatalog?.(visibleModels(catalog.models, next.disabledModels, { showHidden: next.showHiddenModels }));
+          options.onCatalog?.(modelsFor(next));
           if (allowed.autoCheckin !== undefined) syncAutoCheckin();
           return { ok: true, status: await buildStatusDocument() };
         }
@@ -470,21 +453,6 @@ export function createRuntime(options: RuntimeOptions): Runtime {
           const modelId = typeof body['modelId'] === 'string' ? body['modelId'] : undefined;
           const outcome = await testAccount(id, modelId);
           return { ok: outcome.outcome === 'ok', probe: outcome };
-        }
-
-        case 'probe-effort': {
-          const ids = readOptionalIds(body, 'modelIds')
-            ?? visibleModels(catalog.models, [], { showHidden: options.state().showHiddenModels }).map((model) => model.id);
-          const account = await anyUsableAccount();
-          if (account === undefined) {
-            throw actionError('no-account', '没有可用账号，先登录或导入账号');
-          }
-          const token = await options.accounts.accessToken(account.id);
-          if (token === undefined) {
-            throw actionError('no-token', '取不到账号令牌，无法探测');
-          }
-          const results = await probeEffortForModels(account.id, token, ids);
-          return { ok: true, accountId: account.id, results };
         }
 
         case 'checkin': {
@@ -616,80 +584,6 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     }
   }
 
-  /**
-   * 对一组模型逐个探测思考强度，结论写缓存并回填目录。
-   *
-   * **串行**执行：每个模型最多 5 次探测请求（baseline + sentinel + 三档），
-   * 并发会把上游的限流墙变成错误风暴，也会让用户在等待时看到一片「unknown」。
-   * 单个模型的探测失败不影响其余模型 —— 探测花积分，一次抖动不该浪费整批。
-   *
-   * @param accountId - 发起探测的账号 id。
-   * @param token - 该账号的访问令牌。
-   * @param modelIds - 要探测的模型 id。
-   * @returns 每模型的探测结果（含缓存命中标记）。
-   */
-  async function probeEffortForModels(
-    accountId: string,
-    token: string,
-    modelIds: readonly string[],
-  ): Promise<Array<{ modelId: string; validation: EffortProbeResult['validation']; efforts: string[]; cached: boolean }>> {
-    const path = options.probeCachePath?.() ?? probeCachePath();
-    const records = await loadProbeCache();
-    const results: Array<{ modelId: string; validation: EffortProbeResult['validation']; efforts: string[]; cached: boolean }> = [];
-    for (const modelId of modelIds) {
-      const model = catalog.models.find((item) => item.id === modelId);
-      if (model === undefined) {
-        results.push({ modelId, validation: 'unknown', efforts: [], cached: false });
-        continue;
-      }
-      // 缓存新鲜则直接用，不再花积分重测。
-      const hit = lookup(records, accountId, fingerprintOf(model), now());
-      if (hit !== undefined) {
-        results.push({ modelId, validation: hit.result.validation, efforts: hit.result.efforts, cached: true });
-        continue;
-      }
-      // 单模型的探测整体包住：client 已把网络异常归一成沉默，这里兜住其余
-      // 意外（例如探测逻辑自身抛错），记一条 unknown 继续下一个模型，
-      // 兑现「单模型失败不中断整批」。
-      let result;
-      try {
-        result = await probeEffort({
-          send: (effort) =>
-            options.client.probeEffort({ accessToken: token, model: model.id, ...(effort === undefined ? {} : { effort }) }),
-          isStopped: () => disposed,
-        });
-      } catch (error) {
-        options.warn(`模型 ${model.id} 的思考强度探测异常（跳过该模型）：${error instanceof Error ? error.message : String(error)}`);
-        results.push({ modelId, validation: 'unknown', efforts: [], cached: false });
-        continue;
-      }
-      if (disposed) break;
-      // 只缓存确定性结论：暂态 unknown（网络抖动形态）不落盘 —— 否则一次抖动
-      // 会把「未探测」冻结 14 天，后面的重测全部命中陈旧的 unknown。
-      if (isDecisive(result.validation)) {
-        await writeProbeCache(records, { accountId, fingerprint: fingerprintOf(model), result, atMs: now() }, path)
-          .then((next) => {
-            records.length = 0;
-            records.push(...next);
-          })
-          .catch((error: unknown) => {
-            // 缓存写不动不该让探测白做：结果照常返回，下次再写。
-            options.warn(`写探测缓存失败（结果仍可用）：${error instanceof Error ? error.message : String(error)}`);
-          });
-      }
-      results.push({ modelId, validation: result.validation, efforts: result.efforts, cached: false });
-    }
-    // 回填目录：本轮实际探测过的行按结论更新（non-validating/unknown 也要回填，
-    // 清掉可能残留的陈旧档位；缓存命中的行由目录刷新路径负责，这里不动）。
-    const probed = new Map(results.filter((item) => !item.cached).map((item) => [item.modelId, item]));
-    const models = catalog.models.map((model) => {
-      const fresh = probed.get(model.id);
-      if (fresh === undefined) return model;
-      return applyEffortProbe(model, { validation: fresh.validation, efforts: fresh.efforts });
-    });
-    setCatalog({ ...catalog, models }, null);
-    return results;
-  }
 
   /**
    * 签到错误 → 稳定分类。上游码优先，文案兜底只用于旧版本没有码的情况。

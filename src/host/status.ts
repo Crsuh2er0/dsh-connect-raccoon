@@ -50,10 +50,8 @@ export interface ModelView {
   multiplier: string;
   promo: string | null;
   reasoning: boolean;
-  /** 探测确认接受的思考档位；未探测或为空。 */
+  /** 用户手动勾选要展示的思考档位；没有勾选时为空。 */
   effortLevels: string[];
-  /** 探测验证结论；未探测或 unknown 时为 null（区分「未探测」与「不校验」）。 */
-  effortValidation: 'validating' | 'non-validating' | null;
   /** 上游标记为未公开（`visible:false`）；界面据此加提示，不改变可用性。 */
   hidden: boolean;
   enabled: boolean;
@@ -305,7 +303,6 @@ export function buildStatus(input: StatusInput): StatusDocument {
         promo: model.promo ?? null,
         reasoning: model.reasoning,
         effortLevels: model.effortLevels,
-        effortValidation: model.effortValidation ?? null,
         hidden: model.hidden,
         enabled: !input.state.disabledModels.includes(model.id),
       })),
@@ -322,6 +319,9 @@ export function buildStatus(input: StatusInput): StatusDocument {
       // 数组做一次拷贝：这份文档会被序列化给别人，不该和内存态共享引用。
       disabledModels: [...input.state.disabledModels],
       enabledAccounts: [...input.state.enabledAccounts],
+      effortLevelsByModel: Object.fromEntries(
+        Object.entries(input.state.effortLevelsByModel).map(([id, levels]) => [id, [...levels]]),
+      ),
       reuseDesktop: input.reuseDesktop,
     },
   };

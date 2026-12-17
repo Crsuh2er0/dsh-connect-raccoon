@@ -138,7 +138,6 @@ ctx.plugin(plugin, {
   reuseDesktop: false,
   writeBackDesktop: false,
   warmOnStart: false,
-  defaultReasoningEffort: '',
   maxFailoverAttempts: 3,
 });
 await new Promise((r) => { setTimeout(r, 1200); });

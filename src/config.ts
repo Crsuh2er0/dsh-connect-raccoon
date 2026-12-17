@@ -49,12 +49,6 @@ export const Config = z.object({
     .description('插件启动时预拉一次模型目录与账号状态，让卡片与选择器更快显示真实数据。')
     .default(true),
 
-  /** 默认思考档位（模型未声明时兜底）。 */
-  defaultReasoningEffort: z
-    .string()
-    .description('默认思考档位：off / low / medium / high / max。留空沿用上游默认。')
-    .default(''),
-
   /**
    * 换号时的最大尝试次数。
    *
@@ -74,7 +68,6 @@ export interface RaccoonConfig {
   reuseDesktop: boolean;
   writeBackDesktop: boolean;
   warmOnStart: boolean;
-  defaultReasoningEffort: string;
   maxFailoverAttempts: number;
 }
 

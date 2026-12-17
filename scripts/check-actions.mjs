@@ -116,7 +116,6 @@ notes.push(`宿主读的字段：${[...readKeys].sort().join(', ')}`);
  */
 const OPTIONAL_FIELDS = new Map([
   ['modelId', '不传时用目录里第一个模型（界面不做模型选择，测的是账号通不通，不是某个模型）'],
-  ['modelIds', '不传时探测全部可见模型（探测按钮不做逐模型选择，一次探测整张目录）'],
 ]);
 for (const key of readKeys) {
   if (sentKeys.has(key)) continue;

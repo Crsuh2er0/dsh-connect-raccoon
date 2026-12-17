@@ -101,7 +101,25 @@ for (const key of ['STATUS_PATH', 'ACTION_PATH']) {
   else problems.push(`bundle 里没有宿主路径 ${expected}`);
 }
 
-// 6. 令牌字段绝不该出现在浏览器半边。
+// 6. 思考档位列表：浏览器半边手抄了一份，必须与 constants.ts 的 EFFORT_LEVELS 一致。
+//    两边漂移不会报错，只会让界面出现一个宿主不认识的勾选框（或反过来少一个）。
+const effortHost = /export const EFFORT_LEVELS = \[([^\]]+)\] as const;/.exec(constants);
+const effortBrowser = /var EFFORT_LEVELS = \[([^\]]+)\];/.exec(source);
+if (effortHost === null || effortBrowser === null) {
+  problems.push('找不到 EFFORT_LEVELS（宿主 src/constants.ts 或浏览器 bundle 里缺一处）');
+} else {
+  const levels = (text) =>
+    text.split(',').map((item) => item.trim().replace(/^'|'$/g, '')).filter((item) => item !== '');
+  const hostLevels = levels(effortHost[1]);
+  const browserLevels = levels(effortBrowser[1]);
+  if (hostLevels.join('|') !== browserLevels.join('|')) {
+    problems.push(`EFFORT_LEVELS 不一致：宿主 [${hostLevels.join(', ')}]，浏览器 [${browserLevels.join(', ')}]`);
+  } else {
+    console.log(`ok   EFFORT_LEVELS 与宿主一致（${hostLevels.join(' / ')}）`);
+  }
+}
+
+// 7. 令牌字段绝不该出现在浏览器半边。
 //    claim_token 也算：领取凭证只留在宿主内存，页面里任何脚本都不该拿到它。
 const leaked = [...source.matchAll(/\b(accessToken|refreshToken|access_token|refresh_token|claimToken|claim_token)\b/g)].length;
 if (leaked === 0) console.log('ok   bundle 里没有令牌字段（含 claim_token）');

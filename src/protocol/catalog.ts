@@ -8,8 +8,8 @@
  * @module dsh-connect-raccoon/protocol/catalog
  */
 
+import { EFFORT_LEVELS } from '../constants.ts';
 import { RaccoonError } from './errors.ts';
-import type { EffortProbeResult } from './effort.ts';
 
 /** 一条模型目录条目。 */
 export interface CatalogModel {
@@ -45,27 +45,18 @@ export interface CatalogModel {
    * 是否提供思考档位控件。
    *
    * 上游目录**没有**思考强度的结构化声明，`reasoning` 标签也不可作依据
-   * （协议 §5.3），所以这个开关只能由用户显式触发的探测来设置：探测判为
-   * `validating` 且至少接受一个档位时为 true，其余（未探测、non-validating、
-   * unknown）为 false —— 宁可没有档位控件，也不给看起来能用、实际被忽略的选项。
+   * （协议 §5.3），网关又不校验 `reasoning_effort`（哨兵值同样 200），所以
+   * 能力无法实测得出。这里只由用户在设置页手动勾选：勾了至少一个档位就为
+   * true，否则为 false（默认不给档位控件）。
    */
   reasoning: boolean;
   /**
-   * 探测确认接受的思考档位（validating 时非空，如 `['low','high']`）。
+   * 用户手动勾选要展示的思考档位（如 `['low','high']`）。
    *
-   * 空数组有两种含义：尚未探测，或探测结论不支持任何档位。adapter 据此装配
-   * 档位映射；界面结合 {@link effortValidation} 区分「未探测」与「不支持」。
+   * 空数组表示不提供档位控件。adapter 据此装配 pi-ai 的档位映射：
+   * 勾中的档位映射到自己，未勾的映射为 `null`（选择器里不出现）。
    */
   effortLevels: string[];
-  /**
-   * 探测给出的验证结论；未探测或 unknown 时缺省。
-   *
-   * 与 `effortLevels` 配合区分三态：`validating`（支持档位，档位列表非空或
-   * 为空表示校验但不提供任何档）、`non-validating`（网关不校验该字段，
-   * 探测结论无假阳性但也没有档位控件）、缺省（尚未探测）。界面据此展示，
-   * 避免把「不校验」误显示成「未探测」。
-   */
-  effortValidation?: 'validating' | 'non-validating';
   /**
    * 上游把它标记为不可见（`visible: false`）。
    *
@@ -392,30 +383,27 @@ export function parseCatalog(payload: unknown, now: number = Date.now()): Catalo
 }
 
 /**
- * 把一次思考强度探测结论应用到一条目录行。
+ * 把用户手动勾选的思考档位应用到整份目录（纯函数，不改输入）。
  *
- * `validating` 且至少接受一个档位 → 打开档位控件并记录档位；其余形态
- * （non-validating、unknown）一律不提供档位 —— 探测花积分，结论是实测的，
- * 不凭经验补档位。
+ * 只改「展示哪些档位」这一个维度：上游不校验 `reasoning_effort`，所以这里
+ * 不是能力声明，而是用户的选择。没有条目的模型保持默认（`reasoning=false`、
+ * 无档位），空数组的条目同样视为「不提供档位」。
  *
- * @param model - 目录行。
- * @param result - 探测结论。
- * @returns 应用后的新目录行（不改输入）。
+ * @param models - 完整目录。
+ * @param selection - 模型 id → 要展示的档位。
+ * @returns 应用后的新目录。
  */
-export function applyEffortProbe(model: CatalogModel, result: EffortProbeResult): CatalogModel {
-  if (result.validation !== 'validating' || result.efforts.length === 0) {
-    // unknown 不写 validation（保持「未探测」的缺省）；non-validating 与
-    // validating 但零档位都写结论，界面才能区分「不校验」与「未探测」。
-    if (result.validation === 'unknown') {
-      // 必须显式丢弃：模型此前可能带过 validating 结论，缓存过期重探撞上暂态
-      // unknown 时，若展开保留旧 effortValidation，界面会把「未测出」显示成
-      // 「无可用档位」，与真相（本轮没测出）相悖。
-      const { effortValidation: _stale, ...rest } = model;
-      return { ...rest, reasoning: false, effortLevels: [] };
-    }
-    return { ...model, reasoning: false, effortLevels: [], effortValidation: result.validation };
-  }
-  return { ...model, reasoning: true, effortLevels: [...result.efforts], effortValidation: 'validating' };
+export function withEffortSelection(
+  models: readonly CatalogModel[],
+  selection: Readonly<Record<string, readonly string[]>>,
+): CatalogModel[] {
+  return models.map((model) => {
+    const requested = selection[model.id];
+    if (requested === undefined) return model;
+    const levels = EFFORT_LEVELS.filter((level) => requested.includes(level));
+    if (levels.length === 0) return model;
+    return { ...model, reasoning: true, effortLevels: [...levels] };
+  });
 }
 
 /**

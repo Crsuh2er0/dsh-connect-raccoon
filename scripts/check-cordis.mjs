@@ -73,7 +73,6 @@ try {
     reuseDesktop: false,
     writeBackDesktop: false,
     warmOnStart: false,
-    defaultReasoningEffort: '',
     maxFailoverAttempts: 3,
   });
   await new Promise((resolve) => { setTimeout(resolve, 600); });

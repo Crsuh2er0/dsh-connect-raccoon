@@ -88,6 +88,16 @@ export const CATALOG_TTL_MS = 10 * 60 * 1000;
 /** 积分缓存时长（余额是只读的，但没必要每次开卡片都问一遍）。 */
 export const CREDITS_TTL_MS = 2 * 60 * 1000;
 
+/**
+ * 手动勾选时可用的思考档位（升序，不含 `off`）。
+ *
+ * 这是 DSH / pi-ai 的档位词表：`off`（关闭思考）始终可选，不需要勾选；
+ * 其余六个档位勾上哪个，模型选择器里就出现哪个。上游网关对 `reasoning_effort`
+ * 只做部分校验（哨兵值同样返回 200，见 `docs/PROTOCOL.md` §5.3），所以这里
+ * 不猜「上游支持哪些」，只表达「用户想让选择器显示哪些」。
+ */
+export const EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
 /** 二维码轮询的下限与上限（服务端给 `poll_interval`，这里夹取防呆）。 */
 export const QR_POLL_MIN_MS = 1_000;
 /** 见 {@link QR_POLL_MIN_MS}。 */

@@ -5,10 +5,10 @@ import {
   FALLBACK_CATALOG,
   MEASURED_TEXT_ONLY,
   MEASURED_VISION,
-  applyEffortProbe,
   decideVision,
   parseCatalog,
   visibleModels,
+  withEffortSelection,
 } from '../src/protocol/catalog.ts';
 import type { CatalogModel } from '../src/protocol/catalog.ts';
 import { RaccoonError } from '../src/protocol/errors.ts';
@@ -321,7 +321,7 @@ test('识图判定：未知模型无标签 → 保守判为 false（宁可少宣
   assert.equal(decideVision('brand-new-model-3000', []), false);
 });
 
-test('applyEffortProbe：validating 且有档位 → 打开开关并记录档位', () => {
+test('withEffortSelection：勾选的档位 → 打开开关，按固定顺序去重并丢掉不认识的档位', () => {
   const model: CatalogModel = {
     id: 'glm-5-3',
     name: 'GLM-5.3',
@@ -333,14 +333,14 @@ test('applyEffortProbe：validating 且有档位 → 打开开关并记录档位
     effortLevels: [],
     hidden: false,
   };
-  const applied = applyEffortProbe(model, { validation: 'validating', efforts: ['low', 'high'] });
-  assert.equal(applied.reasoning, true, 'validating 且有档位时开关打开');
-  assert.deepEqual(applied.effortLevels, ['low', 'high']);
-  assert.equal(applied.effortValidation, 'validating', 'validating 时应写验证结论');
+  const applied = withEffortSelection([model], { 'glm-5-3': ['high', 'low', 'high', 'bogus'] })[0]!;
+  assert.equal(applied.reasoning, true, '勾了档位就打开开关');
+  assert.deepEqual(applied.effortLevels, ['low', 'high'], '按 EFFORT_LEVELS 顺序去重，未知档位丢弃');
   assert.equal(applied.id, 'glm-5-3', '其余字段不变');
+  assert.deepEqual(model.effortLevels, [], '不改输入对象');
 });
 
-test('applyEffortProbe：non-validating / unknown / 零档位 → 一律关闭', () => {
+test('withEffortSelection：没有条目 / 空数组 / 全是不认识的档位 → 保持默认', () => {
   const model: CatalogModel = {
     id: 'glm-5-3',
     name: 'GLM-5.3',
@@ -348,52 +348,20 @@ test('applyEffortProbe：non-validating / unknown / 零档位 → 一律关闭',
     contextWindow: 1000000,
     maxTokens: 100000,
     multiplier: 'x0.75',
-    reasoning: true,
-    effortLevels: ['low'],
+    reasoning: false,
+    effortLevels: [],
     hidden: false,
   };
-  // 已有档位的模型收到否定结论时，开关与档位都要被清掉。
-  for (const result of [
-    { validation: 'non-validating', efforts: [] },
-    { validation: 'unknown', efforts: [] },
-    { validation: 'validating', efforts: [] },
-  ]) {
-    const applied = applyEffortProbe(model, result);
-    assert.equal(applied.reasoning, false, `${result.validation} 时开关关闭`);
-    assert.deepEqual(applied.effortLevels, [], `${result.validation} 时档位清空`);
-    // unknown 保持「未探测」的缺省；non-validating 与 validating 零档位
-    // 都要写结论，界面才能区分「不校验」与「未探测」。
-    assert.equal(
-      applied.effortValidation,
-      result.validation === 'unknown' ? undefined : result.validation,
-      `${result.validation} 的验证结论落值`,
-    );
+  for (const selection of [{}, { 'glm-5-3': [] }, { 'glm-5-3': ['bogus'] }]) {
+    const [applied] = withEffortSelection([model], selection);
+    assert.equal(applied?.reasoning, false, `${JSON.stringify(selection)} 不该打开开关`);
+    assert.deepEqual(applied?.effortLevels, [], `${JSON.stringify(selection)} 不该产生档位`);
   }
-  assert.deepEqual(model.effortLevels, ['low'], '不改输入对象');
 });
 
-test('applyEffortProbe：unknown 必须清除入参上残留的旧验证结论', () => {
-  // 场景：模型此前探测为 validating（缓存里有档位），缓存过期后重探撞上
-  // 暂态 unknown —— 返回的目录行必须回到「未探测」的缺省，否则界面会把
-  // 「未测出」显示成「无可用档位」。
-  const model: CatalogModel = {
-    id: 'glm-5-3',
-    name: 'GLM-5.3',
-    vision: false,
-    contextWindow: 1000000,
-    maxTokens: 100000,
-    multiplier: 'x0.75',
-    reasoning: true,
-    effortLevels: ['low', 'high'],
-    effortValidation: 'validating',
-    hidden: false,
-  };
-  const applied = applyEffortProbe(model, { validation: 'unknown', efforts: [] });
-  assert.equal(applied.reasoning, false);
-  assert.deepEqual(applied.effortLevels, []);
-  assert.equal(
-    applied.effortValidation,
-    undefined,
-    '暂态 unknown 必须清除旧的 validating 结论，回到「未探测」缺省',
-  );
+test('withEffortSelection：按模型 id 精确匹配，不误伤同前缀的其它模型', () => {
+  const base = { name: 'm', vision: false, contextWindow: 1, maxTokens: 1, multiplier: '', reasoning: false, effortLevels: [] as string[], hidden: false };
+  const out = withEffortSelection([{ ...base, id: 'glm-5-3' }, { ...base, id: 'glm-5-3-flash' }], { 'glm-5-3': ['low'] });
+  assert.deepEqual(out[0]?.effortLevels, ['low'], '命中同名模型');
+  assert.deepEqual(out[1]?.effortLevels, [], '前缀相同的另一个模型不受影响');
 });

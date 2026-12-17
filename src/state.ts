@@ -14,7 +14,7 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { STATE_FILENAME } from './constants.ts';
+import { EFFORT_LEVELS, STATE_FILENAME } from './constants.ts';
 
 /** 状态刷新间隔的五档（1 / 5 / 10 / 30 / 60 分钟）。 */
 export const POLL_INTERVAL_CHOICES: readonly number[] = Object.freeze([
@@ -66,6 +66,14 @@ export interface PluginState {
    * 不稳定的模型干扰；需要试的人自己打开，并知道它可能明天就没了。
    */
   showHiddenModels: boolean;
+  /**
+   * 手动勾选的思考档位：模型 id → 要展示的档位。
+   *
+   * 上游网关不校验 `reasoning_effort`（哨兵值也返回 200，见 PROTOCOL §5.3），
+   * 所以「这个模型支持哪些档位」无法实测得出；这里只表达用户想让模型选择器
+   * 显示哪些档位。空对象 = 所有模型都不提供档位控件（默认）。
+   */
+  effortLevelsByModel: Record<string, string[]>;
 }
 
 /** 当前状态格式版本；升版必须提供相邻迁移，见 {@link normalizeState}。 */
@@ -82,6 +90,7 @@ export const DEFAULT_STATE: PluginState = Object.freeze({
   autoCheckin: false,
   lastAutoCheckinDay: '',
   showHiddenModels: false,
+  effortLevelsByModel: {},
 }) as PluginState;
 
 /** 状态文件路径。 */
@@ -95,6 +104,27 @@ export function dshHome(env: NodeJS.ProcessEnv = process.env): string {
   return typeof configured === 'string' && configured.trim() !== ''
     ? configured.trim()
     : join(homedir(), '.dsh');
+}
+
+/**
+ * 收敛「模型 id → 思考档位」这张表。
+ *
+ * 只保留认识的档位并按 {@link EFFORT_LEVELS} 的固定顺序去重；空数组的条目直接丢掉
+ * （空数组与「没有条目」语义相同，留着只会让状态文件越来越脏）。
+ * 页面和配置文件都可能写坏这张表，所以收敛放在唯一的状态入口，而不是每个调用方。
+ *
+ * @param raw - 任意输入。
+ * @returns 可安全使用的表。
+ */
+export function normalizeEffortLevelsByModel(raw: unknown): Record<string, string[]> {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (id === '' || !Array.isArray(value)) continue;
+    const levels = EFFORT_LEVELS.filter((level) => value.includes(level));
+    if (levels.length > 0) out[id] = [...levels];
+  }
+  return out;
 }
 
 /**
@@ -136,6 +166,7 @@ export function normalizeState(raw: unknown): PluginState {
     autoCheckin: bool(record['autoCheckin'], DEFAULT_STATE.autoCheckin),
     lastAutoCheckinDay,
     showHiddenModels: bool(record['showHiddenModels'], DEFAULT_STATE.showHiddenModels),
+    effortLevelsByModel: normalizeEffortLevelsByModel(record['effortLevelsByModel']),
   };
 }
 

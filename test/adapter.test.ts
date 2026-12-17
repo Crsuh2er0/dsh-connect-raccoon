@@ -65,3 +65,26 @@ test('模型列表：隐藏模型、极小倍率与未知倍率的边界', () =>
   assert.equal(infos[2]?.name, 'Unknown', '未知倍率不拼后缀');
   assert.equal(infos[2]?.description, '131K 上下文', '未知倍率也要保留上下文描述');
 });
+test('模型选择器：只勾选的档位出现在 reasoning.efforts 里，其余档位被显式置空', async () => {
+  const made = createRaccoonAdapter({
+    catalog: () => [model({ id: 'glm-5-3', reasoning: true, effortLevels: ['low', 'high'] })],
+    baseUrl: () => 'http://127.0.0.1:1',
+    token: () => 'test-key',
+  });
+  const info = await made.adapter.resolveModel('raccoon', 'glm-5-3', new AbortController().signal);
+  assert.deepEqual(
+    info.reasoning?.efforts.map((effort) => effort.id),
+    ['off', 'low', 'high'],
+    '未勾选的 minimal/medium/xhigh/max 不能出现在选择器里（off 始终可用）',
+  );
+});
+
+test('模型选择器：一个档位都没勾 → 不给 reasoning，选择器不出现档位控件', async () => {
+  const made = createRaccoonAdapter({
+    catalog: () => [model({ id: 'glm-5-3' })],
+    baseUrl: () => 'http://127.0.0.1:1',
+    token: () => 'test-key',
+  });
+  const info = await made.adapter.resolveModel('raccoon', 'glm-5-3', new AbortController().signal);
+  assert.equal(info.reasoning, undefined, '没有手动档位时不该出现一个「只有 off」的假控件');
+});

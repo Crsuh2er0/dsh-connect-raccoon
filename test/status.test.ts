@@ -248,10 +248,17 @@ test('buildStatus：state 必须透出 PluginState 的全部字段', () => {
 
 test('buildStatus：state 里的数组是拷贝，不与内存态共享引用', () => {
   // 序列化出去的文档若和内存态共享数组，调用方 push 一下就会改到插件内部状态。
-  const state: PluginState = { ...DEFAULT_STATE, disabledModels: ['a'], enabledAccounts: ['acc_1'] };
+  const state: PluginState = {
+    ...DEFAULT_STATE,
+    disabledModels: ['a'],
+    enabledAccounts: ['acc_1'],
+    effortLevelsByModel: { 'glm-5-3': ['low'] },
+  };
   const doc = buildStatus(statusInput({ state }));
   doc.state.disabledModels.push('b');
   doc.state.enabledAccounts.push('acc_2');
+  doc.state.effortLevelsByModel['glm-5-3']?.push('high');
   assert.deepEqual(state.disabledModels, ['a'], 'disabledModels 被外部改动污染了内存态');
   assert.deepEqual(state.enabledAccounts, ['acc_1'], 'enabledAccounts 被外部改动污染了内存态');
+  assert.deepEqual(state.effortLevelsByModel, { 'glm-5-3': ['low'] }, '档位表被外部改动污染了内存态');
 });

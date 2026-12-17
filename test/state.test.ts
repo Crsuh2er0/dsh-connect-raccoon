@@ -132,3 +132,31 @@ test('旧版本（版本号更小或缺省）的状态文件 → 仍正常读取
   assert.deepEqual(state.enabledAccounts, ['acc_old']);
   assert.equal(state.composerPill, true, '缺省字段由默认值补齐');
 });
+test('effortLevelsByModel：只保留认识的档位、按固定顺序排、丢掉空条目', async (t) => {
+  const home = await freshHome(t);
+  await writeFile(
+    join(home, STATE_FILENAME),
+    JSON.stringify({
+      effortLevelsByModel: {
+        'glm-5-3': ['high', 'bogus', 'low', 'high'],
+        'kimi-k3': [],
+        'bad-type': 'low',
+        '': ['low'],
+      },
+    }),
+    'utf8',
+  );
+  const state = await readState({ home });
+  assert.deepEqual(
+    state.effortLevelsByModel,
+    { 'glm-5-3': ['low', 'high'] },
+    '未知档位、重复项、空数组、非数组与空 id 都应被收敛掉',
+  );
+});
+
+test('effortLevelsByModel：整份替换（界面每次写回完整表，不靠宿主做增量合并）', async (t) => {
+  const home = await freshHome(t);
+  await writeState({ effortLevelsByModel: { a: ['low'] } }, { home });
+  const next = await writeState({ effortLevelsByModel: { b: ['high'] } }, { home });
+  assert.deepEqual(next.effortLevelsByModel, { b: ['high'] }, '写回即替换；保留别的条目是界面的责任');
+});

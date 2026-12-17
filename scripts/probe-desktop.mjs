@@ -115,7 +115,6 @@ ctx.plugin(plugin, {
   reuseDesktop: true,
   writeBackDesktop: true,
   warmOnStart: true, // 关键：预热时应当自动采纳桌面端登录态
-  defaultReasoningEffort: '',
   maxFailoverAttempts: 3,
 });
 await new Promise((r) => { setTimeout(r, 1500); });

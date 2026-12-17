@@ -7,7 +7,6 @@ interface RaccoonConfig {
   reuseDesktop: boolean;
   writeBackDesktop: boolean;
   warmOnStart: boolean;
-  defaultReasoningEffort: string;
   maxFailoverAttempts: number;
 }
 /** 插件名（Cordis 用它做诊断前缀）。 */
