@@ -69,7 +69,7 @@ function statusInput(patch: Partial<StatusInput> = {}): StatusInput {
     lastFailover: null,
     catalog: { source: 'live', fetchedAtMs: NOW, error: null, models: [] },
     login: IDLE_LOGIN,
-    checkin: { lastRunAtMs: null, results: [] },
+    checkin: { lastRunAtMs: null, results: [], source: null },
     state: { ...DEFAULT_STATE } as PluginState,
     reuseDesktop: true,
     ...patch,
@@ -115,6 +115,25 @@ test('buildStatus：credits 读不到 → 是 null 而不是 {total:0}', () => {
   const doc = buildStatus(statusInput({ accounts: [{ account, usable: { usable: true }, credits: undefined, cooldownMs: 0 }] }));
   const view = doc.accounts[0];
   assert.equal(view?.credits, null, `余额读不到时应为 null，实际是 ${JSON.stringify(view?.credits)}`);
+});
+
+test('buildStatus：checkin.source 如实透传（自动 / 手动 / 未跑过）', () => {
+  const never = buildStatus(statusInput());
+  assert.equal(never.checkin.source, null, '没跑过签到时 source 应为 null');
+
+  const auto = buildStatus(statusInput({
+    checkin: {
+      lastRunAtMs: NOW,
+      results: [{ accountId: 'acc_x', outcome: 'captcha-required', message: '需验证', retry: 'captcha' }],
+      source: 'auto',
+    },
+  }));
+  assert.equal(auto.checkin.source, 'auto', '自动签到应标明 auto');
+
+  const manual = buildStatus(statusInput({
+    checkin: { lastRunAtMs: NOW, results: [], source: 'manual' },
+  }));
+  assert.equal(manual.checkin.source, 'manual', '手动签到应标明 manual');
 });
 
 test('buildStatus：账号排序 → 当前选用第一，其余池成员在前，再按 expiresAtMs 升序', () => {

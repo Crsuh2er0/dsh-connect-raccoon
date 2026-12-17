@@ -31,6 +31,8 @@ export type RaccoonAction =
   | 'test-account'
   | 'probe-effort'
   | 'checkin'
+  | 'checkin-prepare'
+  | 'checkin-claim'
   | 'import-accounts'
   | 'export-accounts';
 
@@ -49,6 +51,8 @@ export const ACTIONS: readonly RaccoonAction[] = [
   'test-account',
   'probe-effort',
   'checkin',
+  'checkin-prepare',
+  'checkin-claim',
   'import-accounts',
   'export-accounts',
 ];

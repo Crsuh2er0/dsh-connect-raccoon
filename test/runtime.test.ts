@@ -36,6 +36,7 @@ function harness(input: {
   saveState?: (patch: Partial<Omit<PluginState, 'schemaVersion'>>) => Promise<PluginState>;
   setTimer?: RuntimeOptions['setTimer'];
   clearTimer?: RuntimeOptions['clearTimer'];
+  now?: () => number;
 } = {}) {
   const list = input.accounts ?? [stored('acc_0000000000000001')];
   let state: PluginState = { ...DEFAULT_STATE, ...input.state };
@@ -82,7 +83,7 @@ function harness(input: {
     config: () => ({ enabled: true, reuseDesktop: false }),
     warn: () => undefined,
     openBrowser: () => false,
-    now: () => NOW,
+    now: input.now ?? (() => NOW),
     ...(input.setTimer === undefined ? {} : { setTimer: input.setTimer }),
     ...(input.clearTimer === undefined ? {} : { clearTimer: input.clearTimer }),
   });
@@ -103,9 +104,58 @@ test('自动签到：开启后为可签到账号跑一次并记下北京日期',
   assert.equal(h.state().lastAutoCheckinDay, '2026-12-14', '应记下北京时间的今天');
   assert.deepEqual(
     h.calls.filter((call) => call.startsWith('claim:')),
-    ['claim:token-acc_0000000000000001'],
-    '应对账号触发一次发放',
+    [],
+    '自动签到没有浏览器验证码，不能发 claim（空验证码会被上游拒绝）',
   );
+  assert.deepEqual(
+    h.calls.filter((call) => call.startsWith('prepare:')),
+    ['prepare:token-acc_0000000000000001'],
+    '应只调一次 prepare 检查可领资格',
+  );
+  h.runtime.dispose();
+});
+
+test('自动签到：结果来源标为 auto，浏览器据此自动补验证', async () => {
+  const h = harness({ state: { autoCheckin: true } });
+  h.runtime.syncAutoCheckin();
+  await waitFor(() => h.state().lastAutoCheckinDay !== '');
+  const status = await h.runtime.status();
+
+  assert.equal(status.checkin.source, 'auto', '自动签到跑出的结果应标明来源');
+  assert.equal(status.checkin.results[0]?.outcome, 'captcha-required', '可领账号应如实报需验证');
+  h.runtime.dispose();
+});
+
+test('手动签到：结果来源标为 manual', async () => {
+  const h = harness();
+  await h.runtime.run('checkin', { accountIds: ['acc_0000000000000001'] });
+  const status = await h.runtime.status();
+
+  assert.equal(status.checkin.source, 'manual', '手动批量签到应标明 manual');
+  h.runtime.dispose();
+});
+
+test('手动补领不改自动来源：自动那批仍是 auto，其余账号不会重新自动弹验证', async () => {
+  const h = harness({
+    accounts: [stored('acc_0000000000000001'), stored('acc_0000000000000002')],
+    state: { autoCheckin: true },
+  });
+  h.runtime.syncAutoCheckin();
+  await waitFor(() => h.state().lastAutoCheckinDay !== '');
+
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const claimed = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { ok: boolean };
+  assert.equal(claimed.ok, true, '手动补领应成功');
+
+  const status = await h.runtime.status();
+  assert.equal(status.checkin.source, 'auto', '手动补领后来源应保持 auto');
+  const claimedRow = status.checkin.results.find((item) => item.accountId === 'acc_0000000000000001');
+  const otherRow = status.checkin.results.find((item) => item.accountId === 'acc_0000000000000002');
+  assert.equal(claimedRow?.outcome, 'claimed', '被补领的账号结果应更新为 claimed');
+  assert.equal(otherRow?.outcome, 'captcha-required', '另一个账号仍保留需验证');
   h.runtime.dispose();
 });
 
@@ -174,7 +224,8 @@ test('自动签到：多次 sync 只跑一次', async () => {
   h.runtime.syncAutoCheckin();
   await waitFor(() => h.state().lastAutoCheckinDay !== '');
 
-  assert.equal(h.calls.filter((call) => call.startsWith('claim:')).length, 1, '同一账号只应发放一次');
+  assert.equal(h.calls.filter((call) => call.startsWith('prepare:')).length, 1, '同一账号只应准备一次');
+  assert.equal(h.calls.filter((call) => call.startsWith('claim:')).length, 0, '自动签到不应发 claim');
   h.runtime.dispose();
 });
 
@@ -230,9 +281,9 @@ test('自动与手动签到串行：自动进行中时手动不会插队', async
   release?.();
   await manual;
   assert.equal(
-    h.calls.filter((call) => call.startsWith('claim:token-acc_0000000000000002')).length,
+    h.calls.filter((call) => call.startsWith('prepare:token-acc_0000000000000002')).length,
     2,
-    '自动与手动各自发放一次，串行不重入',
+    '自动与手动各自准备一次，串行不重入',
   );
   h.runtime.dispose();
 });
@@ -258,7 +309,7 @@ test('自动签到：零点定时器到点补跑并重排，关闭开关后清�
   h.state().lastAutoCheckinDay = '2026-12-13';
   timers.shift()?.callback();
   await waitFor(() => h.state().lastAutoCheckinDay === '2026-12-14');
-  assert.ok(h.calls.some((call) => call.startsWith('claim:')), '到点应补跑一次');
+  assert.ok(h.calls.some((call) => call.startsWith('prepare:')), '到点应补跑一次');
   await waitFor(() => timers.length === 1);
 
   h.state().autoCheckin = false;
@@ -277,7 +328,7 @@ test('手动签到：企业版账号得到 unsupported 且不发写请求', asyn
   assert.ok(!h.calls.some((call) => call.startsWith('claim:')), '不应发出写请求');
   h.runtime.dispose();
 });
-test('签到：把 prepare 的 claim_token 原样交给 claim，captcha 先传空串', async () => {
+test('签到：checkin 只 prepare，不拿空验证码发 claim', async () => {
   const seen: Array<{ claimToken: string; captchaParam: string }> = [];
   const h = harness({
     prepare: async () => ({ claimToken: 'claim-abc', points: 300 }),
@@ -287,11 +338,65 @@ test('签到：把 prepare 的 claim_token 原样交给 claim，captcha 先传�
     },
   });
   const result = await h.runtime.run('checkin', { accountIds: ['acc_0000000000000001'] }) as {
-    results: Array<{ outcome: string }>;
+    results: Array<{ outcome: string; retry?: string }>;
   };
 
-  assert.equal(result.results[0]?.outcome, 'claimed', '上游确认后才是 claimed');
-  assert.deepEqual(seen, [{ claimToken: 'claim-abc', captchaParam: '' }], '凭证原样传递，验证码先空串');
+  assert.equal(result.results[0]?.outcome, 'captcha-required', '有可领积分但没有验证码时应如实报需验证');
+  assert.equal(result.results[0]?.retry, 'captcha', '应提示重新验证');
+  assert.deepEqual(seen, [], '绝不能用空 captchaParam 调 claim');
+  assert.equal(h.calls.filter((call) => call.startsWith('claim:')).length, 0, '不应发写请求');
+  h.runtime.dispose();
+});
+
+test('手动领取：prepare → 验证码 claim 成功，凭证不进浏览器', async () => {
+  const seen: Array<{ claimToken: string; captchaParam: string }> = [];
+  const h = harness({
+    prepare: async () => ({ claimToken: 'claim-abc', points: 300 }),
+    claim: async (_token, input) => {
+      seen.push(input);
+      return { grantedPoints: 300, availablePoints: 3300 };
+    },
+  });
+  const prepared = await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' }) as {
+    ok: boolean;
+    result: { outcome: string; points?: number; claimToken?: string };
+  };
+  assert.equal(prepared.ok, true, '准备应成功');
+  assert.equal(prepared.result.outcome, 'ready', '有可领积分时 outcome 为 ready');
+  assert.equal(prepared.result.points, 300, '应返回可领取积分数');
+  assert.equal(prepared.result.claimToken, undefined, 'claim_token 不应出现在动作结果里');
+
+  const claimed = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { ok: boolean; result: { outcome: string; grantedPoints?: number; availablePoints?: number } };
+  assert.equal(claimed.ok, true, '领取应成功');
+  assert.equal(claimed.result.outcome, 'claimed', '上游确认后才是 claimed');
+  assert.equal(claimed.result.grantedPoints, 300, '应返回实际到账积分');
+  assert.deepEqual(seen, [{ claimToken: 'claim-abc', captchaParam: 'verify-token' }], '宿主应使用暂存的凭证并带上验证码');
+  h.runtime.dispose();
+});
+
+test('手动领取：缺 captchaParam 直接 bad-request，不调上游', async () => {
+  const h = harness({ prepare: async () => ({ claimToken: 'claim-abc', points: 300 }) });
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  await assert.rejects(
+    () => h.runtime.run('checkin-claim', { accountId: 'acc_0000000000000001', captchaParam: '' }),
+    (error: unknown) => (error as { code?: string }).code === 'bad-request',
+  );
+  assert.equal(h.calls.filter((call) => call.startsWith('claim:')).length, 0, '空验证码不应发出 claim');
+  h.runtime.dispose();
+});
+
+test('手动领取：没有先 prepare 就 claim → claim-expired 提示重新发起', async () => {
+  const h = harness();
+  const claimed = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { ok: boolean; result: { outcome: string; code?: string; retry?: string } };
+  assert.equal(claimed.ok, false, '没有凭证应失败');
+  assert.equal(claimed.result.code, 'claim-expired', '应提示凭证过期');
+  assert.equal(claimed.result.retry, 'prepare', '应让界面重新发起领取');
   h.runtime.dispose();
 });
 
@@ -309,14 +414,202 @@ test('签到：prepare 说没有可领积分 → already，不调用 claim', asy
 test('签到：上游要求验证码 → captcha-required，不谎报成功', async () => {
   const h = harness({
     claim: async () => {
-      throw Object.assign(new Error('captcha required'), { upstreamCode: 1000206 });
+      throw Object.assign(new Error('captcha required'), { upstreamCode: 1000201 });
     },
   });
-  const result = await h.runtime.run('checkin', { accountIds: ['acc_0000000000000001'] }) as {
-    results: Array<{ outcome: string }>;
-  };
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const result = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { outcome: string; code?: string; retry?: string } };
 
-  assert.equal(result.results[0]?.outcome, 'captcha-required', '验证码应单独成一类');
+  assert.equal(result.result.outcome, 'captcha-required', '验证码无效应单独成一类');
+  assert.equal(result.result.retry, 'captcha', '应提示重新验证');
+  h.runtime.dispose();
+});
+
+test('手动领取：1000206 是领取失败，不是验证码要求', async () => {
+  const h = harness({
+    claim: async () => {
+      throw Object.assign(new Error('claim failed'), { upstreamCode: 1000206 });
+    },
+  });
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const result = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { outcome: string; code?: string } };
+
+  assert.equal(result.result.outcome, 'failed', '1000206 应是失败');
+  assert.notEqual(result.result.outcome, 'captcha-required', '不能把领取失败报成需验证');
+  assert.equal(result.result.retry, null, '领取失败不该让界面重新弹验证码');
+  h.runtime.dispose();
+});
+
+test('手动领取：批量签到拿到的凭证被复用 → prepare 不再打第二次上游', async () => {
+  const h = harness();
+  await h.runtime.run('checkin', { accountIds: ['acc_0000000000000001'] });
+  assert.equal(h.calls.filter((call) => call.startsWith('prepare:')).length, 1, '批量签到先 prepare 一次');
+
+  const prepared = await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' }) as {
+    ok: boolean;
+    result: { outcome: string; points?: number };
+  };
+  assert.equal(prepared.ok, true, '未过期的凭证应直接复用');
+  assert.equal(prepared.result.outcome, 'ready');
+  assert.equal(prepared.result.points, 300);
+  assert.equal(h.calls.filter((call) => call.startsWith('prepare:')).length, 1, '不应重复 prepare（上游不保证幂等）');
+  h.runtime.dispose();
+});
+
+test('手动领取：凭证 5 分钟过期 → claim-expired，且不发写请求', async () => {
+  let clock = NOW;
+  const h = harness({ now: () => clock });
+  await h.runtime.run('checkin', { accountIds: ['acc_0000000000000001'] });
+  clock = NOW + 5 * 60_000 + 1;
+
+  const claimed = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { ok: boolean; result: { code?: string; retry?: string } };
+  assert.equal(claimed.ok, false, '过期凭证应失败');
+  assert.equal(claimed.result.code, 'claim-expired');
+  assert.equal(claimed.result.retry, 'prepare', '应提示重新发起');
+  assert.equal(h.calls.filter((call) => call.startsWith('claim:')).length, 0, '过期凭证绝不能发出去');
+  h.runtime.dispose();
+});
+
+test('手动领取：非验证码失败会丢掉凭证 → 再 claim 只能重新 prepare', async () => {
+  const h = harness({
+    claim: async () => {
+      throw new RaccoonError({ code: 'rate-limited', message: '操作过于频繁' });
+    },
+  });
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const first = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { outcome: string; code?: string } };
+  assert.equal(first.result.outcome, 'failed');
+  assert.equal(first.result.code, 'rate-limited');
+
+  const second = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { code?: string } };
+  assert.equal(second.result.code, 'claim-expired', '限流失败后凭证应作废');
+  assert.equal(h.calls.filter((call) => call.startsWith('claim:')).length, 1, '第二次不该再打上游');
+  h.runtime.dispose();
+});
+
+test('签到：上游只给验证码文案、不给码 → 仍归为需验证（窄口径兜底）', async () => {
+  const h = harness({
+    claim: async () => {
+      throw new Error('请完成人机验证后重试');
+    },
+  });
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const result = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { outcome: string; retry?: string } };
+
+  assert.equal(result.result.outcome, 'captcha-required', '文案兜底应认出验证码要求');
+  assert.equal(result.result.retry, 'captcha');
+  h.runtime.dispose();
+});
+
+test('手动领取：验证码不可用（1000202）→ captcha-required，并给单独文案', async () => {
+  const h = harness({
+    claim: async () => {
+      throw new RaccoonError({ code: 'captcha-unavailable', message: '服务不可用' });
+    },
+  });
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const result = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { outcome: string; message: string } };
+
+  assert.equal(result.result.outcome, 'captcha-required');
+  assert.match(result.result.message, /暂时不可用/, '不可用要与「验证码错误」区分开');
+  h.runtime.dispose();
+});
+
+test('手动领取：1000205 领取处理中 → failed + retry=prepare', async () => {
+  const h = harness({
+    claim: async () => {
+      throw Object.assign(new Error('processing'), { upstreamCode: 1000205 });
+    },
+  });
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const result = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { outcome: string; retry?: string; code?: string } };
+
+  assert.equal(result.result.outcome, 'failed');
+  assert.equal(result.result.retry, 'prepare', '处理中应让界面稍后重新查询结果');
+  assert.equal(result.result.code, '1000205');
+  h.runtime.dispose();
+});
+
+test('手动领取：验证码无效后同一凭证还能重试一次', async () => {
+  let calls = 0;
+  const h = harness({
+    claim: async () => {
+      calls += 1;
+      if (calls === 1) throw Object.assign(new Error('captcha invalid'), { upstreamCode: 1000201 });
+      return { grantedPoints: 300, availablePoints: 3300 };
+    },
+  });
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const first = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'bad-token',
+  }) as { result: { outcome: string } };
+  assert.equal(first.result.outcome, 'captcha-required', '第一次应提示重新验证');
+
+  const second = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'good-token',
+  }) as { result: { outcome: string } };
+  assert.equal(second.result.outcome, 'claimed', '同一凭证重试验证后应能领取');
+  h.runtime.dispose();
+});
+
+test('手动领取：上游说已领取 → already，动作仍算成功且结果写进状态', async () => {
+  const h = harness({
+    claim: async () => {
+      throw new RaccoonError({ code: 'already-claimed', message: '今天已经领过' });
+    },
+  });
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const claimed = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { ok: boolean; result: { outcome: string } };
+
+  assert.equal(claimed.ok, true, 'already 不是错误，是成功的结果');
+  assert.equal(claimed.result.outcome, 'already');
+  const status = await h.runtime.status();
+  assert.equal(status.checkin.results[0]?.outcome, 'already', '结果应写进状态文档');
+  h.runtime.dispose();
+});
+
+test('签到：无关的 already 文案不被当成已领取', async () => {
+  const h = harness({
+    claim: async () => {
+      throw Object.assign(new Error('Already reported by upstream'), { upstreamCode: 1000206 });
+    },
+  });
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const result = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { outcome: string } };
+
+  assert.equal(result.result.outcome, 'failed', '有稳定码时按码分类，不猜文案');
   h.runtime.dispose();
 });
 test('签到：上游以稳定码 captcha-required 拒绝 → 归类为需验证', async () => {
@@ -325,11 +618,13 @@ test('签到：上游以稳定码 captcha-required 拒绝 → 归类为需验证
       throw new RaccoonError({ code: 'captcha-required', message: '需要验证' });
     },
   });
-  const result = await h.runtime.run('checkin', { accountIds: ['acc_0000000000000001'] }) as {
-    results: Array<{ outcome: string }>;
-  };
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const result = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { outcome: string } };
 
-  assert.equal(result.results[0]?.outcome, 'captcha-required', '稳定码应优先于文案');
+  assert.equal(result.result.outcome, 'captcha-required', '稳定码应优先于文案');
   h.runtime.dispose();
 });
 
@@ -339,11 +634,13 @@ test('签到：authorization_verify 保持失败，不被当成验证码', async
       throw new RaccoonError({ code: 'authorization-verify', message: '登录态已失效' });
     },
   });
-  const result = await h.runtime.run('checkin', { accountIds: ['acc_0000000000000001'] }) as {
-    results: Array<{ outcome: string }>;
-  };
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  const result = await h.runtime.run('checkin-claim', {
+    accountId: 'acc_0000000000000001',
+    captchaParam: 'verify-token',
+  }) as { result: { outcome: string } };
 
-  assert.equal(result.results[0]?.outcome, 'failed', '登录态失效不是验证码');
+  assert.equal(result.result.outcome, 'failed', '登录态失效不是验证码');
   h.runtime.dispose();
 });
 test('设置页目录保留已禁用模型，模型选择器仍然过滤', async () => {

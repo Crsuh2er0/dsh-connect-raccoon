@@ -110,6 +110,7 @@ const FIXTURE = {
     supported: true,
     lastRunAtMs: 1760000000000,
     results: [{ accountId: 'acc_5f3a1b2c3d4e5f60', outcome: 'already', message: '今天已领过' }],
+    source: 'auto',
   },
   state: {
     disabledModels: ['glm-5-3'],
@@ -145,6 +146,7 @@ if (loaded === undefined) {
 // 2. 用最小的 react 垫片取到模块，看四件套。
 const element = (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } });
 const shimRequire = (name) => {
+  if (name === 'react-dom') return { createPortal: (node) => node };
   if (name !== 'react') throw new Error(`不该 require ${name}`);
   return {
     createElement: element,

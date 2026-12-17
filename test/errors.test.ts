@@ -102,6 +102,23 @@ test('classifyThrown：普通 Error → network-error；TimeoutError → timeout
   assert.equal(passed, original, '已是 RaccoonError 时应返回同一引用，不要重新包装');
 });
 
+test('每日领取业务码：1000201–1000207 逐条映射（来自桌面端 1.3.0 错误表）', () => {
+  const expected: Readonly<Record<string, UpstreamErrorCode>> = {
+    '1000201': 'captcha-invalid',
+    '1000202': 'captcha-unavailable',
+    '1000203': 'claim-expired',
+    '1000204': 'already-claimed',
+    '1000205': 'claim-processing',
+    '1000206': 'upstream-error',
+    '1000207': 'claim-expired',
+  };
+  for (const [upstreamCode, code] of Object.entries(expected)) {
+    const error = expectCode({ status: 400, payload: { code: upstreamCode } }, code);
+    assert.equal(String(error.upstreamCode), upstreamCode, `应保留业务码 ${upstreamCode}`);
+  }
+  assert.equal(UPSTREAM_CODE_MAP['1000206'], 'upstream-error', '1000206 不是验证码要求，不能映射成 captcha-required');
+});
+
 test('claimStatusError：已知状态归一成稳定码，未知状态返回 undefined', () => {
   assert.equal(claimStatusError('captcha_required')?.code, 'captcha-required', '验证码状态应归类');
   assert.equal(claimStatusError('already_claimed')?.code, 'already-claimed', '已领取状态应归类');

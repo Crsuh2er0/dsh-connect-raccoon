@@ -21,6 +21,10 @@ export type UpstreamErrorCode =
   | 'qr-invalid'
   | 'qr-expired'
   | 'captcha-required'
+  | 'captcha-invalid'
+  | 'captcha-unavailable'
+  | 'claim-expired'
+  | 'claim-processing'
   | 'already-claimed'
   | 'network-error'
   | 'timeout'
@@ -87,9 +91,16 @@ export const UPSTREAM_CODE_MAP: Readonly<Record<string, UpstreamErrorCode>> = Ob
   // 积分
   points_insufficient: 'out-of-credit',
   insufficient_points: 'out-of-credit',
-  // 桌面端 1.3.0 把 1000206 当作验证码结果（app.asar 的 73280 模块里
-  // `n = 1000206 === t` 即 captchaResult）。
-  '1000206': 'captcha-required',
+  // 每日积分领取（桌面端 1.3.0 领取卡片的错误表，逐条来自 app.asar）：
+  // 1000201 才是「验证码无效/缺失」；1000206 是「领取失败」，不是验证码要求。
+  // 此前把 1000206 映射成 captcha-required，会让真正的领取失败显示成「需验证」。
+  '1000201': 'captcha-invalid',
+  '1000202': 'captcha-unavailable',
+  '1000203': 'claim-expired',
+  '1000204': 'already-claimed',
+  '1000205': 'claim-processing',
+  '1000206': 'upstream-error',
+  '1000207': 'claim-expired',
   // 扫码
   AUTH_QRCODE_INVALID: 'qr-invalid',
   AUTH_QRCODE_EXPIRED: 'qr-expired',
@@ -102,7 +113,13 @@ const CODE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   '200003': '登录态已失效，请换一个账号或重新登录',
   '100002': '续期凭据格式非法，请重新登录',
   '200035': '授权码已失效（一次性，可能已用过），请重新发起登录',
-  '1000206': '每日积分领取需要人机验证',
+  '1000201': '人机验证结果无效或缺失，请重新验证',
+  '1000202': '人机验证暂不可用，请稍后重试',
+  '1000203': '领取凭证已过期，请重新发起领取',
+  '1000205': '领取正在处理中，请稍候查看结果',
+  '1000206': '每日积分领取失败，请稍后重试',
+  '1000207': '领取凭证已过期，请重新发起领取',
+  // 1000204（今日已领）没有单独文案：分类为 already-claimed，由调用方展示「已领取」。
   user_model_rate_limited: '该模型的吞吐额度被限（不是请求频率），请稍后重发或换一个模型',
   AUTH_QRCODE_INVALID: '二维码无效，请重新发起扫码登录',
   AUTH_QRCODE_EXPIRED: '二维码已过期，请重新发起扫码登录',

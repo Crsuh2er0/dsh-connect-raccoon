@@ -62,11 +62,35 @@ export interface ModelView {
 /** 一次签到尝试的稳定结果（契约 §三）。 */
 export type CheckinOutcome = 'claimed' | 'already' | 'captcha-required' | 'failed' | 'unsupported' | 'cancelled';
 
+/** 最近一次批量签到是谁发起的：自动签到只允许浏览器自动补验证，手动批量仍走可见弹层。 */
+export type CheckinSource = 'auto' | 'manual';
+
 /** 单个账号的签到结果。 */
 export interface CheckinResult {
   accountId: string;
   outcome: CheckinOutcome;
   message: string;
+  /** 稳定错误码（上游/本地的 error.code）；成功时没有。 */
+  code?: string | null;
+  /** 下一步该怎么重试：重新验证码，或重新发起领取；不需要时没有。 */
+  retry?: 'captcha' | 'prepare' | null;
+  /** 本次实际到账积分（仅 outcome=claimed）。 */
+  grantedPoints?: number;
+  /** 领取后的可用积分（仅 outcome=claimed）。 */
+  availablePoints?: number;
+}
+
+/** 单账号手动领取的准备结果（`checkin-prepare`）。 */
+export interface CheckinPreparation {
+  accountId: string;
+  outcome: 'ready' | 'already' | 'unsupported' | 'failed' | 'cancelled';
+  message: string;
+  /** 可领取积分；只有 outcome=ready 才有。 */
+  points?: number;
+  /** 稳定错误码；失败时可能有。 */
+  code?: string | null;
+  /** 失败后建议的重试方式。 */
+  retry?: 'captcha' | 'prepare' | null;
 }
 
 /** 状态文档。 */
@@ -110,6 +134,8 @@ export interface StatusDocument {
     supported: boolean;
     lastRunAtMs: number | null;
     results: CheckinResult[];
+    /** 最近一次批量签到的来源；没有跑过时为 null。 */
+    source: CheckinSource | null;
   };
   /**
    * 完整插件状态 + 配置项 `reuseDesktop`。
@@ -151,6 +177,7 @@ export interface StatusInput {
   checkin: {
     lastRunAtMs: number | null;
     results: CheckinResult[];
+    source: CheckinSource | null;
   };
   state: PluginState;
   reuseDesktop: boolean;
@@ -288,6 +315,7 @@ export function buildStatus(input: StatusInput): StatusDocument {
       supported: views.some((view) => view.canCheckin),
       lastRunAtMs: input.checkin.lastRunAtMs,
       results: input.checkin.results,
+      source: input.checkin.source,
     },
     state: {
       ...input.state,

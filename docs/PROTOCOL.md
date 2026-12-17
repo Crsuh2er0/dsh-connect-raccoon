@@ -1091,11 +1091,17 @@ static async claimDailyPoints(e) {
 }
 ```
 
-同一 chunk 的领取卡片代码把 `1000206` 当作验证码结果（`n = 1000206 === t` 即 `captchaResult`），所以领取可能要求 `captcha_param`。
+领取卡片的错误表（同一 chunk 模块 `28067`）逐条可读：`1000201` = 验证码无效（`captchaInvalid`，
+留在 `verifying` 让用户重试）、`1000202` = 验证码不可用、`1000203`/`1000207` = 凭证过期、
+`1000204` = 今日已领、`1000205` = 处理中、`1000206` = 领取失败。**`1000206` 不是验证码要求**
+（此前本文件把它记成 `captchaResult` 是误读）。验证码参数来自阿里云验证码 2.0：
+`SceneId: '1pkmy0x3'`、`prefix: 'hk1r5l'`、`mode: 'popup'`，SDK 为
+`https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js`，
+验证回调给出的串就是 `captcha_param`。
 
 **活体验证（2026-12-14，只 prepare、不 claim）**：用本机桌面端登录态调 `POST /api/web/points/v2/daily-claim/prepare`，返回 `points=300` 且带 `claim_token`，证明端点存在且接受桌面端 Bearer 凭据。当天积分此前已由用户在客户端领取，因此没有再次调用 `claim`。
 
-结论：上面「setting_info 触发 + bills 核对」对 1.3.0 之前的客户端仍然成立；1.3.0 的领取卡片走 prepare/claim，claim 可能需要人机验证。
+结论：上面「setting_info 触发 + bills 核对」对 1.3.0 之前的客户端仍然成立；1.3.0 的领取卡片走 prepare/claim，claim 必须带阿里云验证码回调给出的 `captcha_param`（桌面端无验证码时不会发 claim）。
 
 ### 6.3 新手奖励：两条 grant
 

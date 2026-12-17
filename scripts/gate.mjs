@@ -45,7 +45,7 @@ const steps = [
   // 回环回调端到端：只对着**跑起来的**宿主有意义。
   ...(process.argv.includes('--live') ? [
     ['probe-loopback', [process.execPath, 'scripts/probe-loopback.mjs']],
-    // 15 个动作逐个打一遍：名字对得上 ≠ 调了没事。
+    // 17 个动作逐个打一遍：名字对得上 ≠ 调了没事。
     ['probe-actions', [process.execPath, 'scripts/probe-actions.mjs']],
   ] : []),
 ];

@@ -143,7 +143,8 @@
     "lastRunAtMs": 1760000000000,
     "results": [                       // 最近一次批量签到结果
       { "accountId": "acc_5f3a…", "outcome": "already", "message": "今天已领过" }
-    ]
+    ],
+    "source": "auto"                  // auto | manual | null：最近一次批量签到由谁发起
   },
 
   "state": {                           // 插件状态快照（部分字段仅宿主可写）
@@ -167,6 +168,14 @@
 3. 数组顺序有含义：`accounts` 按「当前 → 池成员 → 其余，再按到期时间升序」排。
 4. `state.lastAutoCheckinDay` 由宿主维护：自动签到每个北京时间日期最多一次，当天失败不自动重试；
    浏览器只能通过 `settings` 动作改白名单字段，写不了这个字段。
+5. `checkin.source` 标明最近一次批量签到的发起方（`auto` / `manual`，没跑过为 `null`）。
+   浏览器只在 `source=auto` 且 `state.autoCheckin=true` 时自动补验证码领取（不可见弹层，
+   每个自动签到日期、每个账号只自动尝试一次，已尝试记录落在浏览器 localStorage，
+   刷新/重启后不会重复自动尝试）；手动批量签到仍用可见弹层。
+   `checkin-claim` 成功后保留原 `source`，不会把自动那批改成手动。
+6. 自动补领只在 `source=auto` 时进行；用户在此期间手动点「批量签到」或「领取积分」时，
+   手动弹层抢占验证码，自动补领让位。手动批次会把 `source` 改成 `manual`，因此当天剩余
+   账号不再自动补领，需要用户在「账号池」tab 手动领取。
 
 ---
 
@@ -186,20 +195,36 @@
 | `settings` | `{patch: {...}}` | 改插件状态 | `{ok, status}` |
 | `test-account` | `{accountId: string, modelId?: string}` | 发一次真实体积探测（**花钱**） | `{ok, probe}` |
 | `probe-effort` | `{modelIds?: string[]}` | 逐模型探测思考强度（**花钱**，结论按账号+目录行指纹缓存 14 天） | `{ok, accountId, results}`；results 每项为 `{modelId, validation, efforts, cached}`（validation：`validating`/`non-validating`/`unknown`；cached：是否命中缓存未重测） |
-| `checkin` | `{accountIds?: string[]}` | 给指定/勾选账号逐个领取每日积分（**写操作**：`prepare` → `claim`，验证码按需提示） | `{ok, results}` |
+| `checkin` | `{accountIds?: string[]}` | 给指定/勾选账号逐个领取每日积分（只调 `prepare` 检查可领资格，**不写账号**；需要人机验证的账号返回 `captcha-required`） | `{ok, results}` |
+| `checkin-prepare` | `{accountId: string}` | 为单个账号申请今日领取资格（不写账号；宿主已有未过期的领取凭证时直接复用，否则才调 `prepare`；凭证留在宿主，不进页面） | 成功 `{ok: true, result}`；失败 `{ok: false, error, result}`；result 为 `{accountId, outcome, message, points?, code?, retry?}`，outcome：`ready`/`already`/`unsupported`/`failed`/`cancelled` |
+| `checkin-claim` | `{accountId: string, captchaParam: string}` | 带上阿里云验证码结果完成领取（**写操作**：宿主用自己暂存的 claim_token 调 `daily-claim`） | 成功 `{ok: true, result}`；失败 `{ok: false, error, result}`；result 为 `CheckinResult`（成功时含 `grantedPoints`/`availablePoints`） |
 | `import-accounts` | `{text: string}` | 粘 JSON 导入（**必须带令牌**；脱敏记录会被跳过） | `{ok, imported, skipped}` |
 | `export-accounts` | `{accountIds?: string[]}` | 导出到 `$DSH_HOME/raccoon-vault/exports/*.json`（**令牌落文件、不进页面**） | `{ok, count, path, text}`（`text` 是脱敏预览） |
 
 `checkin.results[].outcome` 取值：`claimed`（上游确认到账）、`already`（今日无可领）、
-`captcha-required`（需人机验证，去客户端领取）、`failed`、`unsupported`（企业版/教育版）、
+`captcha-required`（需人机验证：自动签到来源下浏览器会用不可见的阿里云验证码自动尝试领取，
+失败或超时在右上角提示；手动批量签到会弹出可见弹层，也可在设置页点该账号的「领取积分」
+完成验证后再调 `checkin-claim`）、`failed`、`unsupported`（企业版/教育版）、
 `cancelled`（插件卸载）。只有 `claimed` / `already` 算成功。
+
+`checkin-claim` 的 `captchaParam` 必须是阿里云验证码 SDK 回调给出的非空串；空串/缺失直接
+按 `bad-request` 拒绝，不会向上游发无效请求。领取凭证由宿主内存暂存（5 分钟内有效），
+页面拿不到 `claim_token`。
+
+额外字段：`code`（稳定错误码，成功时 `null`）、`retry`（`captcha` 表示重新验证、`prepare`
+表示领取凭证过期/限频，需要重新点「领取积分」）、`grantedPoints`/`availablePoints`（仅
+`claimed`）。上游 `1000201`/`1000202` 归为 `captcha-required`；`1000203`/`1000207` 归为
+`claim-expired`；`1000205` 归为 `claim-processing`；`1000204` 归为 `already`；`1000206`
+是领取失败（`upstream-error`），**不是**验证码要求。
 
 **`error.code` 取值**（稳定标识，不随文案变）：
 `not-configured`、`loopback-only`、`already-running`、`not-running`、`no-such-account`、
 `desktop-missing`、`desktop-unreadable`、`desktop-no-token`、`login-timeout`、`login-cancelled`、
 `state-mismatch`、`code-expired`（上游 `200035`）、`token-rejected`（`200003`）、
 `token-invalid`（`100002`）、`rate-limited`、`upstream-error`、`network-error`、
-`qr-expired`、`payment-required`、`unsupported-model`。
+`qr-expired`、`payment-required`、`unsupported-model`、`captcha-invalid`（`1000201`）、
+`captcha-unavailable`（`1000202`）、`claim-expired`（`1000203`/`1000207`）、
+`claim-processing`（`1000205`）、`already-claimed`（`1000204`）。
 
 ---
 
@@ -250,9 +275,16 @@ var BUNDLE_NAME = 'dsh-connect-raccoon';
 var PROVIDER_ID = 'raccoon';
 var STATUS_PATH = '/plugins/dsh-connect-raccoon/status';
 var ACTION_PATH = '/plugins/dsh-connect-raccoon/action';
+var CAPTCHA_SDK_URL = 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js';
+var CAPTCHA_SCENE_ID = '1pkmy0x3';
+var CAPTCHA_PREFIX = 'hk1r5l';
 ```
 
-`scripts/check-client.mjs` 会对这四个字符串做逐字比对。
+`scripts/check-client.mjs` 会对这些字符串做逐字比对。验证码场景/前缀与桌面端 1.3.0 相同；
+SDK 由页面在第一次点「领取积分」时动态插入 `<script src="…/AliyunCaptcha.js">` 加载。
+已核对：DSH 认证后的主页面（`dsh-host-frontend-static`）不带 CSP 头，动态外链脚本可加载；
+未认证的配对页带 `script-src 'self' 'unsafe-inline'`，但插件界面不会在那页渲染。
+`window.AliyunCaptchaConfig` 在插脚本前设成 `{region:'cn', prefix:'hk1r5l'}`（SDK 只在加载时读一次）。
 
 ---
 

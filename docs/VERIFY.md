@@ -1,7 +1,7 @@
 # 真机验证清单
 
 > 自动化门禁（`node scripts/gate.mjs`）覆盖了类型、构建、静态自检、文档契约、宿主装载、
-> 打包清单与 154 条单测。**它覆盖不到真机链路**：桌面端凭据、浏览器回环回调、微信扫码
+> 打包清单与 247 条单测。**它覆盖不到真机链路**：桌面端凭据、浏览器回环回调、微信扫码
 > 这三条都需要真人操作上游页面。本文件是那部分的清单。
 >
 > 本机当前状态（2026-11-10）：**未安装小浣熊桌面端**（注册表 / 文件系统 / 进程三处均无证据，
@@ -72,7 +72,12 @@ dsh plugin --profile desktop add link:X:/Agent/deepseek插件/dsh-connect-raccoo
 | C2 | 关掉开关 | 「本次实际使用」立刻回到你手选的那个 |
 | C3 | 关掉开关后把池成员全部取消勾选，再打开开关 | 回 `没有勾选任何账号`（**不会**退化成全选） |
 | C4 | 在「账号池」tab 点某行「测试」 | 该行显示「可用」或具体失败原因（限流 / 积分耗尽 / 令牌失效）；**这会花钱**（发一次真实请求） |
-| C5 | 点「批量签到」 | 逐账号一行结果：`claimed` / `already` / `pending` / `failed` |
+| C5 | 点「批量签到」 | 逐账号一行结果：`claimed` / `already` / `captcha-required` / `failed`；可领账号会弹出「人机验证」窗口 |
+| C5a | 在弹层里点「开始验证」并完成滑块 | 弹层显示「验证通过，正在领取 N 积分…」后关闭；「签到结果」卡片显示该账号「已领取 N 积分（可用 M）」；账号余额刷新 |
+| C5b | 点某账号行尾的「领取积分」 | 与 C5a 相同，但只处理该账号；凭证过期/需重新发起时弹层关闭并在结果里给出原因 |
+| C5c | 断网或拦截 `o.alicdn.com` 后再点「领取积分」 | 弹层显示加载失败提示；**不会**发出带空验证码的领取请求，也不会显示成功 |
+| C5d | 打开「每天自动签到」，等当天自动签到跑出 `captcha-required` | 页面自动用不可见验证码尝试领取（不弹可见窗口）；成功后右上角出现「已自动领取 … 积分」，失败或约 20 秒超时后出现「自动领取 … 失败」或超时提示，可点「知道了」关闭；不会反复重弹 |
+| C5e | 自动补领进行中打开手动弹层 / 点「领取积分」 | 手动弹层正常显示，自动尝试让位；手动完成后自动补领再继续剩余账号（不并发初始化同一个 SDK） |
 
 ---
 
@@ -103,11 +108,11 @@ NODE="C:/Users/<you>/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin
 | `copy-client` | 浏览器半边拷贝完整性（字节数比对） |
 | `check-client` | 语法 / 无 import-export / zh-en 同键 / `t()` 键存在 / 路径逐字一致 / 无令牌字段 |
 | `check-doc-contract` | CONTRACT 里的动作、相位、路由与代码逐个对应 |
-| `check-actions` | **动作契约双向**：宿主实现的 15 个动作浏览器都要调（死代码会被抓）、浏览器调的宿主都要实现、字段名双向一致（无类型检查可依赖） |
+| `check-actions` | **动作契约双向**：宿主实现的 17 个动作浏览器都要调（死代码会被抓）、浏览器调的宿主都要实现、字段名双向一致（无类型检查可依赖） |
 | `check-host` | 宿主能 import、四件套齐全、无 default 导出、patch 行名等于包名、peer 范围逐段带 rc |
 | `check-pack` | 打包清单含必需文件、未混入源码/测试/文档 |
-| `tests` | 154 条单测（逐文件跑，报告落 `test-report.txt`） |
-| `preview-ui` | 浏览器半边三个槽位组件真能被渲染 |
+| `tests` | 247 条单测（逐文件跑，报告落 `test-report.txt`） |
+| `preview-ui` | 浏览器半边四个槽位组件真能被渲染 |
 | `smoke-apply` | 真跑 `apply()`：路由 200、shim 监听、无密钥 401、卸载关端口 |
 | `check-cordis` | 用**真的** Cordis `Context` 装载、卸载后注册全释放 |
 | `check-profile` | profile 里那份已安装副本与源码构建一致（防「改了没生效」） |
@@ -116,7 +121,7 @@ NODE="C:/Users/<you>/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin
 | `probe-tools` | **工具调用透传**：`tools`/`tool_choice` 原样到上游、`tool_calls` 分片原样回宿主、`[DONE]` 保留 |
 | `verify-live` | **运行中的宿主**里 `/status` 回契约形状、无令牌字段、目录非空、客户端 bundle 在位；并比对「主进程启动时间 vs 插件安装时间」 |
 | `probe-loopback` | **对着运行中的宿主**真发一次网页登录：本地监听、`state` 64hex、错的 state 回 400、对的 state 2ms 内回 HTML、假授权码打到真上游被归类成 `code-expired` |
-| `probe-actions` | **15 个动作逐个活体巡检**：非法参数必须被拒且理由可读、可逆动作真跑再恢复、破坏性动作用不存在的 id 打（只验拒绝）、花钱的动作默认跳过（`checkin` 与 `probe-effort` 各自用 `--with-checkin` / `--with-probe` 显式开启） |
+| `probe-actions` | **17 个动作逐个活体巡检**：非法参数必须被拒且理由可读、可逆动作真跑再恢复、破坏性动作用不存在的 id 打（只验拒绝）、花钱的动作默认跳过（`checkin` 与 `probe-effort` 各自用 `--with-checkin` / `--with-probe` 显式开启） |
 
 `--live` 三项在插件没装进任何 profile 的机器上会自动跳过（源码仓库不等于使用者已装）。
 

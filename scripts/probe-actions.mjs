@@ -1,5 +1,5 @@
 /**
- * 15 个动作的**活体巡检**：对着一台跑起来的 DSH 逐个调一遍，看谁在接口边界上炸。
+ * 17 个动作的**活体巡检**：对着一台跑起来的 DSH 逐个调一遍，看谁在接口边界上炸。
  *
  * 为什么需要：`check-actions.mjs` 证明两端名字对得上，但「名字对得上」不等于
  * 「调了就没事」—— 参数类型、状态迁移、错误码都要真跑一次才知道。此前 14 个动作
@@ -150,6 +150,10 @@ await expectAction('members', { ids: 'not-an-array' }, { ok: false }, '');
 await expectAction('settings', { patch: 'not-an-object' }, { ok: false }, '');
 await expectAction('import-accounts', { text: '' }, { ok: false }, '');
 await expectAction('export-accounts', { accountIds: 'not-an-array' }, { ok: false }, '');
+// 手动领取的两个新动作：缺参数必须在本地拒绝，不能拿空验证码去打上游。
+await expectAction('checkin-prepare', {}, { ok: false }, '');
+await expectAction('checkin-claim', {}, { ok: false }, '');
+await expectAction('checkin-claim', { accountId: 'acc_does_not_exist', captchaParam: '' }, { ok: false }, '');
 
 // ── 3. 幂等/可逆动作：真跑一次，再恢复 ─────────────────────────────────
 const before = await status();
@@ -279,5 +283,5 @@ if (problems.length > 0) {
   for (const problem of problems) console.error(`  - ${problem}`);
   process.exitCode = 1;
 } else {
-  console.log(`\n动作活体巡检通过：15 个动作在真实宿主上都能按契约回应。`);
+  console.log(`\n动作活体巡检通过：17 个动作在真实宿主上都能按契约回应。`);
 }

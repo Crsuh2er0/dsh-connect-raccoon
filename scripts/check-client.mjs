@@ -102,8 +102,9 @@ for (const key of ['STATUS_PATH', 'ACTION_PATH']) {
 }
 
 // 6. 令牌字段绝不该出现在浏览器半边。
-const leaked = [...source.matchAll(/\b(accessToken|refreshToken|access_token|refresh_token)\b/g)].length;
-if (leaked === 0) console.log('ok   bundle 里没有令牌字段');
+//    claim_token 也算：领取凭证只留在宿主内存，页面里任何脚本都不该拿到它。
+const leaked = [...source.matchAll(/\b(accessToken|refreshToken|access_token|refresh_token|claimToken|claim_token)\b/g)].length;
+if (leaked === 0) console.log('ok   bundle 里没有令牌字段（含 claim_token）');
 else problems.push(`bundle 里出现令牌字段 ${String(leaked)} 处（必须删掉）`);
 
 if (problems.length > 0) {

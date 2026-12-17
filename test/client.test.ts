@@ -273,7 +273,7 @@ test('claimDailyPoints：业务码非 0 → 抛错并保留 upstreamCode', async
       makeClient(stub.fetchImpl).claimDailyPoints('tok', { claimToken: 'claim-1', captchaParam: '' }),
     );
     assert.equal(String(error.upstreamCode), '1000206', `应保留上游业务码，实际 ${String(error.upstreamCode)}`);
-    assert.equal(error.code, 'captcha-required', `1000206 应映射成 captcha-required，实际 ${error.code}`);
+    assert.equal(error.code, 'upstream-error', `1000206 是领取失败（不是验证码要求），实际 ${error.code}`);
   } finally {
     await stub.close();
   }

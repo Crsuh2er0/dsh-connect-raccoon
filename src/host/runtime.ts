@@ -40,7 +40,7 @@ import type { Accounts } from './accounts.ts';
 import { pickAccount } from './pool.ts';
 import { beijingDay, msUntilNextBeijingDay } from './auto-checkin.ts';
 import { createLoginManager, type LoginManager, type LoginView } from './login.ts';
-import { buildStatus, type CheckinResult, type StatusDocument } from './status.ts';
+import { buildStatus, type CheckinPreparation, type CheckinResult, type CheckinSource, type StatusDocument } from './status.ts';
 import type { PluginState } from '../state.ts';
 import type { RaccoonAction } from './routes.ts';
 
@@ -121,15 +121,20 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   let probeCachePromise: Promise<EffortProbeRecord[]> | undefined;
   let desktopProbe: DesktopProbe | null = null;
   let lastFailover: FailoverRecord | null = null;
-  let lastCheckin: { lastRunAtMs: number | null; results: CheckinResult[] } = {
+  let lastCheckin: { lastRunAtMs: number | null; results: CheckinResult[]; source: CheckinSource | null } = {
     lastRunAtMs: null,
     results: [],
+    source: null,
   };
   let disposed = false;
   /** 自动签到的下一次触发句柄；开关关闭或卸载时清掉。 */
   let autoCheckinTimer: AutoCheckinTimer | undefined;
   /** 签到串行队列：自动与手动不能同时读「今天没领过」再各写一次。 */
   let checkinTail: Promise<void> = Promise.resolve();
+  /** 每个账号 prepare 出来的一次性领取凭证：只留宿主内存，不进浏览器。 */
+  const preparedClaims = new Map<string, { claimToken: string; points: number; expiresAtMs: number }>();
+  /** 领取凭证的本地有效期；过期就当没准备过，让界面重新发起。 */
+  const CLAIM_TOKEN_TTL_MS = 5 * 60_000;
   /** 本进程已经尝试过的自动签到日期：saveState 失败时也不重复打上游。 */
   let autoCheckinAttemptDay = '';
 
@@ -485,8 +490,33 @@ export function createRuntime(options: RuntimeOptions): Runtime {
         case 'checkin': {
           const ids = readOptionalIds(body, 'accountIds') ?? options.state().enabledAccounts;
           // 与自动签到共用一条串行队列：两边同时跑会各自读一次「今天没领过」。
-          const results = await serializeCheckin(() => runCheckin(ids));
+          const results = await serializeCheckin(() => runCheckin(ids, 'manual'));
           return { ok: true, results };
+        }
+
+        case 'checkin-prepare': {
+          const id = requireAccountId(body);
+          const result = await serializeCheckin(() => checkinPrepare(id));
+          return result.outcome === 'failed'
+            ? { ok: false, error: { code: result.code ?? 'upstream-error', message: result.message }, result }
+            : { ok: true, result };
+        }
+
+        case 'checkin-claim': {
+          const id = requireAccountId(body);
+          const captchaParam = body['captchaParam'];
+          if (typeof captchaParam !== 'string' || captchaParam === '') {
+            throw actionError('bad-request', '缺少 captchaParam：请先完成人机验证');
+          }
+          const result = await serializeCheckin(() => checkinClaim(id, captchaParam));
+          if (result.outcome === 'claimed' || result.outcome === 'already') {
+            const kept = lastCheckin.results.filter((item) => item.accountId !== id);
+            // 手动领取保留原来的来源：自动签到跑出来的那批结果仍是自动来源，
+            // 浏览器不该因为用户手动补领一个账号就把其余账号重新自动弹验证。
+            lastCheckin = { lastRunAtMs: now(), results: [...kept, result], source: lastCheckin.source };
+            return { ok: true, result };
+          }
+          return { ok: false, error: { code: result.code ?? 'upstream-error', message: result.message }, result };
         }
 
         case 'export-accounts': {
@@ -546,6 +576,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     dispose() {
       disposed = true;
       clearAutoCheckinTimer();
+      preparedClaims.clear();
       login.dispose();
     },
   };
@@ -661,46 +692,185 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   }
 
   /**
-   * 给一个账号领取每日积分：prepare → claim。
+   * 签到错误 → 稳定分类。上游码优先，文案兜底只用于旧版本没有码的情况。
    *
-   * 验证码是上游按风险触发的：先不带 captcha 尝试，若上游要求验证码就把
-   * `captcha-required` 如实报给界面，而不是假装成功。
+   * 注意：`1000206` 是「领取失败」，不是验证码要求；验证码缺失/无效是 `1000201`。
+   * 这条曾把两者写反，导致真正的领取失败被报成「需验证」并且不再重试。
    */
-  async function checkinOne(id: string): Promise<CheckinResult> {
+  function classifyCheckinError(error: unknown): { outcome: CheckinResult['outcome']; code: string | null; retry: 'captcha' | 'prepare' | null; message: string } {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = error instanceof RaccoonError ? error.code : undefined;
+    const upstreamCode = (error as { upstreamCode?: unknown }).upstreamCode;
+    const upstream = String(upstreamCode ?? '');
+    // 旧版上游可能只给中文文案、不给稳定码：窄口径兜底，且必须排除鉴权类失败
+    // （「登录态已失效」不该被当成「需要验证码」）。
+    const captchaByText =
+      upstream === ''
+      && /验证码|人机验证|滑块|captcha/i.test(message)
+      && !/登录|授权|authorization|unauthor/i.test(message);
+    if (
+      code === 'captcha-required'
+      || code === 'captcha-invalid'
+      || code === 'captcha-unavailable'
+      || upstream === '1000201'
+      || upstream === '1000202'
+      || captchaByText
+    ) {
+      return {
+        outcome: 'captcha-required',
+        code: code ?? (upstream === '' ? null : upstream),
+        retry: 'captcha',
+        message: code === 'captcha-unavailable'
+          ? '人机验证暂时不可用，请稍后重试'
+          : '需要人机验证：在设置页点「领取积分」完成验证，或稍后重试',
+      };
+    }
+    if (code === 'claim-expired' || upstream === '1000203' || upstream === '1000207') {
+      return { outcome: 'failed', code: code ?? upstream, retry: 'prepare', message: '领取凭证已过期，请重新发起领取' };
+    }
+    if (code === 'claim-processing' || upstream === '1000205') {
+      return { outcome: 'failed', code: code ?? upstream, retry: 'prepare', message: '领取正在处理中，请稍后查看结果' };
+    }
+    // 文案兜底同样要窄：只在没有稳定码时认，且英文只认「已领取」这类短语，
+    // 免得把 'Already reported' 之类的无关失败当成「今天已领过」。
+    const alreadyByText =
+      upstream === ''
+      && (code === undefined || code === 'upstream-error')
+      && /已领取|已领过|already\s+(claimed|checked|received)/i.test(message);
+    if (code === 'already-claimed' || upstream === '1000204' || alreadyByText) {
+      return { outcome: 'already', code: code ?? (upstream === '' ? null : upstream), retry: null, message: '今天已经领过' };
+    }
+    if (code === 'rate-limited') {
+      return { outcome: 'failed', code: code ?? upstream, retry: 'prepare', message: '操作过于频繁，请稍后再试' };
+    }
+    return { outcome: 'failed', code: code ?? (upstream === '' ? null : upstream), retry: null, message };
+  }
+
+  /** 账号是否没有个人签到权益（企业版/教育版）。 */
+  async function checkinUnsupported(id: string): Promise<boolean> {
+    const account = await options.vault.get(id);
+    return account !== undefined && (account.identity === 'enterprise' || account.identity === 'education');
+  }
+
+  /**
+   * 准备一个账号的每日领取：只调 `daily-claim/prepare`，不写上游。
+   *
+   * 返回 `points > 0` 时界面要先做阿里云验证码，把验证串交给 `checkin-claim`；
+   * 自动签到走同一条路径但没有浏览器验证码，因此只报 `captcha-required`。
+   */
+  async function checkinPrepare(id: string): Promise<CheckinPreparation> {
     try {
-      // 企业版/教育版没有个人签到权益：显式传入的 id 也在这里挡住，不发出写请求。
-      const account = await options.vault.get(id);
-      if (account !== undefined && (account.identity === 'enterprise' || account.identity === 'education')) {
-        return { accountId: id, outcome: 'unsupported', message: '企业版/教育版账号不支持个人签到' };
+      if (await checkinUnsupported(id)) {
+        return { accountId: id, outcome: 'unsupported', message: '企业版/教育版账号不支持个人签到', code: null, retry: null };
+      }
+      // 自动签到（或上一次 prepare）已经拿到过未过期的凭证：直接复用，不再打一次 prepare。
+      // 上游的 prepare 不保证幂等，同一账号连调两次可能让先前的 claim_token 作废。
+      const cached = preparedClaims.get(id);
+      if (cached !== undefined) {
+        if (cached.expiresAtMs > now()) {
+          return {
+            accountId: id,
+            outcome: 'ready',
+            message: `可领取 ${String(cached.points)} 积分，完成验证后到账`,
+            points: cached.points,
+            code: null,
+            retry: null,
+          };
+        }
+        preparedClaims.delete(id);
       }
       const token = await options.accounts.accessToken(id);
-      if (disposed) return { accountId: id, outcome: 'cancelled', message: '插件已卸载，未发起签到' };
+      if (disposed) return { accountId: id, outcome: 'cancelled', message: '插件已卸载，未发起签到', code: null, retry: null };
       const prepared = await options.client.prepareDailyClaim(token);
       if (prepared.points <= 0) {
-        return { accountId: id, outcome: 'already', message: '今天没有可领取的积分' };
+        preparedClaims.delete(id);
+        return { accountId: id, outcome: 'already', message: '今天没有可领取的积分', code: null, retry: null };
       }
-      if (disposed) return { accountId: id, outcome: 'cancelled', message: '插件已卸载，未发起签到' };
-      const claimed = await options.client.claimDailyPoints(token, {
-        claimToken: prepared.claimToken,
-        captchaParam: '',
-      });
-      return { accountId: id, outcome: 'claimed', message: `已领取 ${String(claimed.grantedPoints)} 积分` };
+      // 凭证留在宿主内存里等 checkin-claim 取用：浏览器只拿得到积分数，
+      // 拿不到 claim_token（页面里任何脚本都不该有机会带走它）。
+      preparedClaims.set(id, { claimToken: prepared.claimToken, points: prepared.points, expiresAtMs: now() + CLAIM_TOKEN_TTL_MS });
+      return {
+        accountId: id,
+        outcome: 'ready',
+        message: `可领取 ${String(prepared.points)} 积分，完成验证后到账`,
+        points: prepared.points,
+        code: null,
+        retry: null,
+      };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const upstreamCode = (error as { upstreamCode?: unknown }).upstreamCode;
-      const code = error instanceof RaccoonError ? error.code : undefined;
-      // 稳定码优先；只有上游没给码时才退回文案判断（不要把 authorization_verify 误判成验证码）。
-      if (
-        code === 'captcha-required'
-        || /captcha|验证码|人机|安全验证|滑块/.test(message)
-        || String(upstreamCode ?? '') === '1000206'
-      ) {
-        return { accountId: id, outcome: 'captcha-required', message: '需要人机验证：请在客户端领取，或稍后重试' };
+      const failure = classifyCheckinError(error);
+      const outcome: CheckinPreparation['outcome'] = failure.outcome === 'already' ? 'already' : 'failed';
+      // prepare 阶段没法弹验证码：需要验证码时建议改走「领取积分」，而不是把
+      // retry='captcha' 和 outcome='failed' 一起丢给界面（契约里没有这种组合）。
+      const retry = failure.retry === 'captcha' ? null : failure.retry;
+      const message = failure.retry === 'captcha' ? '上游要求先完成人机验证：请到「账号池」点该账号的「领取积分」' : failure.message;
+      return { accountId: id, outcome, message, code: failure.code, retry };
+    }
+  }
+
+  /**
+   * 带验证码完成一个账号的领取：`prepare` → `claim`。
+   *
+   * `captchaParam` 必须非空。空串发给上游只会得到 1000201（验证码无效），
+   * 之前固定传空串导致签到永远失败。
+   */
+  async function checkinClaim(id: string, captchaParam: string): Promise<CheckinResult> {
+    try {
+      if (await checkinUnsupported(id)) {
+        return { accountId: id, outcome: 'unsupported', message: '企业版/教育版账号不支持个人签到', code: null, retry: null };
       }
-      if (code === 'already-claimed' || /already|已领取|已领过/.test(message)) {
-        return { accountId: id, outcome: 'already', message: '今天已经领过' };
+      const prepared = preparedClaims.get(id);
+      if (prepared === undefined || prepared.expiresAtMs <= now()) {
+        preparedClaims.delete(id);
+        return { accountId: id, outcome: 'failed', message: '领取凭证已过期，请重新发起领取', code: 'claim-expired', retry: 'prepare' };
       }
-      return { accountId: id, outcome: 'failed', message };
+      const token = await options.accounts.accessToken(id);
+      if (disposed) return { accountId: id, outcome: 'cancelled', message: '插件已卸载，未发起签到', code: null, retry: null };
+      const claimed = await options.client.claimDailyPoints(token, { claimToken: prepared.claimToken, captchaParam });
+      preparedClaims.delete(id);
+      // 到账后立刻把余额缓存标脏，状态文档里下一次会显示新余额。
+      await options.accounts.credits(id, { force: true }).catch(() => undefined);
+      return {
+        accountId: id,
+        outcome: 'claimed',
+        message: `已领取 ${String(claimed.grantedPoints)} 积分`,
+        code: null,
+        retry: null,
+        grantedPoints: claimed.grantedPoints,
+        availablePoints: claimed.availablePoints,
+      };
+    } catch (error) {
+      const failure = classifyCheckinError(error);
+      // 验证码无效/不可用时保留凭证：桌面端也是拿同一个 claim_token 让用户重试验证。
+      if (failure.outcome !== 'captcha-required') preparedClaims.delete(id);
+      return { accountId: id, outcome: failure.outcome, message: failure.message, code: failure.code, retry: failure.retry };
+    }
+  }
+
+  /** 批量签到（自动/手动）入口：现在只调 prepare，把「需要验证码」如实报回去。 */
+  async function checkinOne(id: string): Promise<CheckinResult> {
+    if (await checkinUnsupported(id)) {
+      return { accountId: id, outcome: 'unsupported', message: '企业版/教育版账号不支持个人签到', code: null, retry: null };
+    }
+    try {
+      const token = await options.accounts.accessToken(id);
+      if (disposed) return { accountId: id, outcome: 'cancelled', message: '插件已卸载，未发起签到', code: null, retry: null };
+      const prepared = await options.client.prepareDailyClaim(token);
+      if (prepared.points <= 0) {
+        return { accountId: id, outcome: 'already', message: '今天没有可领取的积分', code: null, retry: null };
+      }
+      // 把凭证留给 checkin-prepare / checkin-claim：否则浏览器自动补验证时还要再 prepare 一次。
+      preparedClaims.set(id, { claimToken: prepared.claimToken, points: prepared.points, expiresAtMs: now() + CLAIM_TOKEN_TTL_MS });
+      return {
+        accountId: id,
+        outcome: 'captcha-required',
+        message: `可领取 ${String(prepared.points)} 积分：在设置页点「领取积分」完成验证`,
+        code: 'captcha-required',
+        retry: 'captcha',
+      };
+    } catch (error) {
+      const failure = classifyCheckinError(error);
+      return { accountId: id, outcome: failure.outcome, message: failure.message, code: failure.code, retry: failure.retry };
     }
   }
 
@@ -715,14 +885,14 @@ export function createRuntime(options: RuntimeOptions): Runtime {
       .map((account) => account.id);
   }
 
-  /** 跑一批签到并把结果记进状态文档。 */
-  async function runCheckin(ids: readonly string[]): Promise<CheckinResult[]> {
+  /** 跑一批签到并把结果记进状态文档；`source` 标明是自动还是手动发起。 */
+  async function runCheckin(ids: readonly string[], source: CheckinSource): Promise<CheckinResult[]> {
     const results: CheckinResult[] = [];
     for (const id of ids) {
       if (disposed) break;
       results.push(await checkinOne(id));
     }
-    if (!disposed) lastCheckin = { lastRunAtMs: now(), results };
+    if (!disposed) lastCheckin = { lastRunAtMs: now(), results, source };
     return results;
   }
 
@@ -743,7 +913,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
       const ids = await checkinIds();
       if (ids.length === 0) return;
       autoCheckinAttemptDay = today;
-      const results = await runCheckin(ids);
+      const results = await runCheckin(ids, 'auto');
       if (disposed) return;
       await options.saveState({ lastAutoCheckinDay: today });
       const unfinished = results.filter(
