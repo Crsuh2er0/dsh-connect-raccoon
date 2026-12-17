@@ -365,3 +365,21 @@ test('withEffortSelection：按模型 id 精确匹配，不误伤同前缀的其
   assert.deepEqual(out[0]?.effortLevels, ['low'], '命中同名模型');
   assert.deepEqual(out[1]?.effortLevels, [], '前缀相同的另一个模型不受影响');
 });
+test('withEffortSelection：模型 id 撞上原型属性（length / map）时不误判、不抛错', () => {
+  const base = { name: 'm', vision: false, contextWindow: 1, maxTokens: 1, multiplier: '', reasoning: false, effortLevels: [] as string[], hidden: false };
+  // 普通对象 {} 上 `selection['length']` 是继承来的 0、`selection['map']` 是函数；
+  // 直接 `requested.includes(...)` 会 TypeError。必须只认 own property。
+  const out = withEffortSelection([{ ...base, id: 'length' }, { ...base, id: 'map' }], {});
+  for (const model of out) {
+    assert.equal(model.reasoning, false, `${model.id} 不该被当成勾了档位`);
+    assert.deepEqual(model.effortLevels, []);
+  }
+});
+
+test('withEffortSelection：__proto__ 键不会变成所有模型的选择', () => {
+  const base = { name: 'm', vision: false, contextWindow: 1, maxTokens: 1, multiplier: '', reasoning: false, effortLevels: [] as string[], hidden: false };
+  const polluted = JSON.parse('{"__proto__":["low"]}') as Record<string, readonly string[]>;
+  const out = withEffortSelection([{ ...base, id: 'glm-5-3' }], polluted);
+  assert.equal(out[0]?.reasoning, false, '继承来的 __proto__ 值不能被当成用户选择');
+  assert.deepEqual(out[0]?.effortLevels, []);
+});

@@ -198,3 +198,32 @@ test('settings：不在目录里的模型条目保留在状态里（整份写回
     h.runtime.dispose();
   }
 });
+test('settings：档位表的值不是字符串数组 → bad-request，且不改状态', async () => {
+  const h = await harness();
+  try {
+    for (const bad of [{ 'glm-5-3': 'low' }, { 'glm-5-3': [1] }, { 'glm-5-3': null }]) {
+      await assert.rejects(
+        () => h.runtime.run('settings', { patch: { effortLevelsByModel: bad } }),
+        /effortLevelsByModel/,
+        `${JSON.stringify(bad)} 必须被明确拒绝，不能静默当成「没勾」`,
+      );
+    }
+    assert.deepEqual(h.state().effortLevelsByModel, {}, '被拒绝的请求不该写状态');
+  } finally {
+    h.runtime.dispose();
+  }
+});
+
+test('settings：__proto__ 等保留键 → bad-request（不能当成普通模型 id 落盘）', async () => {
+  const h = await harness();
+  try {
+    const polluted = JSON.parse('{"__proto__":["low"]}') as Record<string, string[]>;
+    await assert.rejects(
+      () => h.runtime.run('settings', { patch: { effortLevelsByModel: polluted } }),
+      /保留键/,
+    );
+    assert.deepEqual(h.state().effortLevelsByModel, {});
+  } finally {
+    h.runtime.dispose();
+  }
+});

@@ -79,6 +79,19 @@ export interface PluginState {
 /** 当前状态格式版本；升版必须提供相邻迁移，见 {@link normalizeState}。 */
 export const STATE_SCHEMA_VERSION = 1;
 
+/**
+ * 缺省状态的一份可安全修改的副本。
+ *
+ * 不要直接用 `{ ...DEFAULT_STATE }`：那只是浅拷贝，数组与档位表仍与冻结的
+ * DEFAULT_STATE 共享，调用方 push 一下就会改脏全局默认值。本函数把三个容器
+ * 全部新建，回落路径一律用它。
+ *
+ * @returns 新的默认状态（容器都是新建的）。
+ */
+export function defaultState(): PluginState {
+  return { ...DEFAULT_STATE, disabledModels: [], enabledAccounts: [], effortLevelsByModel: {} };
+}
+
 /** 缺省状态。 */
 export const DEFAULT_STATE: PluginState = Object.freeze({
   schemaVersion: STATE_SCHEMA_VERSION,
@@ -120,7 +133,12 @@ export function normalizeEffortLevelsByModel(raw: unknown): Record<string, strin
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: Record<string, string[]> = {};
   for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (id === '' || !Array.isArray(value)) continue;
+    // `out['__proto__'] = …` 是原型赋值而不是写属性：JSON 里一个 __proto__ 键
+    // 就能把返回对象的原型改成数组，后续 `selection['length']` 拿到继承值，
+    // 目录投影的 `requested.includes(...)` 直接抛错。这三个键不可能是真实
+    // 模型 id，丢掉最省事。
+    if (id === '' || id === '__proto__' || id === 'constructor' || id === 'prototype') continue;
+    if (!Array.isArray(value)) continue;
     const levels = EFFORT_LEVELS.filter((level) => value.includes(level));
     if (levels.length > 0) out[id] = [...levels];
   }
@@ -140,12 +158,12 @@ export function normalizeEffortLevelsByModel(raw: unknown): Record<string, strin
  * @returns 可安全使用的状态。
  */
 export function normalizeState(raw: unknown): PluginState {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_STATE };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return defaultState();
   const record = raw as Record<string, unknown>;
   const version = record['schemaVersion'];
   if (typeof version === 'number' && Number.isFinite(version) && version > STATE_SCHEMA_VERSION) {
     // 不打印日志：这一层是纯函数，日志由调用方按需决定。
-    return { ...DEFAULT_STATE };
+    return defaultState();
   }
   const strings = (value: unknown): string[] =>
     Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
@@ -177,7 +195,7 @@ export async function readState(options?: { home?: string }): Promise<PluginStat
     const text = await readFile(statePath(home), 'utf8');
     return normalizeState(JSON.parse(text) as unknown);
   } catch {
-    return { ...DEFAULT_STATE };
+    return defaultState();
   }
 }
 

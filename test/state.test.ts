@@ -160,3 +160,31 @@ test('effortLevelsByModel：整份替换（界面每次写回完整表，不靠�
   const next = await writeState({ effortLevelsByModel: { b: ['high'] } }, { home });
   assert.deepEqual(next.effortLevelsByModel, { b: ['high'] }, '写回即替换；保留别的条目是界面的责任');
 });
+test('effortLevelsByModel：__proto__ / constructor / prototype 被丢弃，原型不被污染', async (t) => {
+  const home = await freshHome(t);
+  // 必须用原始 JSON 文本：JS 对象字面量里的 __proto__ 是设原型，不会产生同名键。
+  await writeFile(
+    join(home, STATE_FILENAME),
+    '{"effortLevelsByModel":{"__proto__":["low"],"constructor":["high"],"prototype":["max"],"glm-5-3":["low"]}}',
+    'utf8',
+  );
+  const state = await readState({ home });
+  assert.deepEqual(state.effortLevelsByModel, { 'glm-5-3': ['low'] }, '保留键不能进入档位表');
+  assert.equal(
+    Object.getPrototypeOf(state.effortLevelsByModel),
+    Object.prototype,
+    '原型必须仍是普通对象（__proto__ 键曾被写成原型赋值，让表变成数组）',
+  );
+});
+
+test('回落路径不与 DEFAULT_STATE 共享容器：调用方改脏一份，下一份仍是干净的', async (t) => {
+  const home = await freshHome(t);
+  const first = await readState({ home });
+  first.disabledModels.push('dirty');
+  first.effortLevelsByModel['dirty'] = ['low'];
+  const second = await readState({ home });
+  assert.deepEqual(second.disabledModels, [], '数组必须是新的一份');
+  assert.deepEqual(second.effortLevelsByModel, {}, '档位表必须是新的一份');
+  assert.deepEqual(DEFAULT_STATE.disabledModels, [], '全局默认值不能被调用方改脏');
+  assert.deepEqual(DEFAULT_STATE.effortLevelsByModel, {});
+});

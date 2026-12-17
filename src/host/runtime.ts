@@ -440,6 +440,16 @@ export function createRuntime(options: RuntimeOptions): Runtime {
             if (effortSelection === null || typeof effortSelection !== 'object' || Array.isArray(effortSelection)) {
               throw actionError('bad-request', 'effortLevelsByModel 必须是「模型 id → 档位数组」的对象');
             }
+            // 值的类型错误必须报出来：静默当成「没勾」会让用户点了勾选框却毫无反馈。
+            for (const [id, levels] of Object.entries(effortSelection as Record<string, unknown>)) {
+              if (id === '') throw actionError('bad-request', 'effortLevelsByModel 的模型 id 不能为空');
+              if (id === '__proto__' || id === 'constructor' || id === 'prototype') {
+                throw actionError('bad-request', `effortLevelsByModel 不接受保留键 ${id}`);
+              }
+              if (!Array.isArray(levels) || !levels.every((level) => typeof level === 'string')) {
+                throw actionError('bad-request', `effortLevelsByModel['${id}'] 必须是字符串数组`);
+              }
+            }
             allowed.effortLevelsByModel = normalizeEffortLevelsByModel(effortSelection);
           }
           const next = await options.saveState(allowed);

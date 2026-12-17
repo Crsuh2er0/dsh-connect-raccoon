@@ -120,6 +120,7 @@
         "promo": "限免一个月",           // 没有活动时为 null
         "reasoning": false,
         "effortLevels": [],             // 手动勾选要展示的思考档位；空 = 不提供档位控件
+        "hidden": false,                // 上游 visible:false；界面默认不展示
         "enabled": true                 // 用户是否启用（禁用名单之外的全部为 true）
       }
     ]
@@ -154,6 +155,7 @@
     "pollIntervalMs": 60000,
     "autoCheckin": false,
     "lastAutoCheckinDay": "",       // 北京时间 YYYY-MM-DD；宿主维护，浏览器不可写
+    "showHiddenModels": false,      // 是否展示上游 visible:false 的模型
     "effortLevelsByModel": {},       // 模型 id → 手动勾选的档位（整份写回；空数组条目不存）
     "reuseDesktop": true
   }

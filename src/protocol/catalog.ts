@@ -398,8 +398,11 @@ export function withEffortSelection(
   selection: Readonly<Record<string, readonly string[]>>,
 ): CatalogModel[] {
   return models.map((model) => {
+    // 必须读 own property：调用方传进来的可能是普通对象，`selection['length']`
+    // 会命中 Array.prototype 的 length，后面 `requested.includes` 直接抛错。
+    if (!Object.prototype.hasOwnProperty.call(selection, model.id)) return model;
     const requested = selection[model.id];
-    if (requested === undefined) return model;
+    if (!Array.isArray(requested)) return model;
     const levels = EFFORT_LEVELS.filter((level) => requested.includes(level));
     if (levels.length === 0) return model;
     return { ...model, reasoning: true, effortLevels: [...levels] };
