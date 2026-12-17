@@ -23,12 +23,23 @@ const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 /** provider 展示名。 */
 const DISPLAY_NAME = '商汤小浣熊';
 
+/**
+ * 模型在 DSH 列表里的展示名。
+ *
+ * 与 dsh-connect-trae 同一约定：模型选择器只保证渲染 `name`，所以把倍率拼进
+ * 名字（`Kimi-K3 · x0.30`），而不是指望描述行被看到。倍率未知时保持原名，
+ * 不要显示成「x」或「x0.00」（0 是限免，不是未知）。
+ */
+function displayNameOf(model: CatalogModel): string {
+  return model.multiplier === '' ? model.name : `${model.name} · ${model.multiplier}`;
+}
+
 /** 把一个目录条目变成 pi-ai 的 chat model。 */
 function toPiModel(info: CatalogModel, baseUrl: string): Model<'openai-completions'> {
   const effortLevels = info.reasoning && info.effortLevels.length > 0 ? info.effortLevels : [];
   return {
     id: info.id,
-    name: info.name,
+    name: displayNameOf(info),
     api: 'openai-completions',
     provider: PROVIDER,
     baseUrl,
@@ -134,11 +145,9 @@ export function toLlmModelInfos(models: readonly CatalogModel[]): LlmModelInfo[]
   return models.map((model) => ({
     provider: PROVIDER,
     id: model.id,
-    name: model.name,
-    description:
-      model.multiplier === ''
-        ? `${String(Math.round(model.contextWindow / 1000))}K 上下文`
-        : `${String(Math.round(model.contextWindow / 1000))}K 上下文 · 倍率 ${model.multiplier}`,
+    name: displayNameOf(model),
+    // 倍率已经在名字里；描述行只留窗口，避免同一行重复两遍「倍率」。
+    description: `${String(Math.round(model.contextWindow / 1000))}K 上下文`,
     inputModalities: model.vision ? (['text', 'image'] as const) : (['text'] as const),
     ...(model.promo === undefined ? {} : { badge: { text: model.promo, tone: 'info' as const } }),
   }));
