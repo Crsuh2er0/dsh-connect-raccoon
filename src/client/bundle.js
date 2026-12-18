@@ -108,7 +108,9 @@
     '.dsr-toast{display:flex;align-items:flex-start;gap:8px;width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);box-shadow:0 8px 28px rgba(0,0,0,.3);font-size:12px;line-height:1.6;pointer-events:auto}',
     '.dsr-toast[data-tone="bad"]{border-color:var(--dsw-alias-brand-primary)}',
     '.dsr-toast-text{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}',
-    'html.dsr-captcha-invisible #aliyunCaptcha-window-popup,html.dsr-captcha-invisible #aliyunCaptcha-window-float,html.dsr-captcha-invisible #aliyunCaptcha-mask,html.dsr-captcha-invisible #aliyunCaptcha-float-wrapper{opacity:0 !important;pointer-events:none !important}'
+    // 不可见模式：把 SDK 的弹窗与遮罩挪到屏幕外，而不是改 opacity / pointer-events。
+    // 元素保持完整可见、可交互，只是不在用户眼前；这样 SDK 自己的显隐与点击逻辑不受影响。
+    'html.dsr-captcha-invisible #aliyunCaptcha-window-popup,html.dsr-captcha-invisible #aliyunCaptcha-window-float,html.dsr-captcha-invisible #aliyunCaptcha-mask,html.dsr-captcha-invisible #aliyunCaptcha-float-wrapper{left:-10000px !important;top:0 !important;right:auto !important;bottom:auto !important;transform:none !important}'
   ].join('\n');
 
   var zh = {
@@ -208,6 +210,7 @@
     autoClaimAlready: '{name} 今天没有可领取的积分',
     autoClaimSucceeded: '已自动领取 {name} 的 {points} 积分',
     autoClaimTimeout: '人机验证超时（可能需要手动滑块），请到设置页「账号池」点「领取积分」。',
+    autoClaimManual: '手动验证',
     testRunning: '测试中…',
     effectiveLine: '实际使用：{label}',
     effectiveReason: '选择依据：{reason}',
@@ -430,6 +433,7 @@
     autoClaimAlready: 'No credits to claim for {name} today',
     autoClaimSucceeded: 'Auto-claimed {points} credits for {name}',
     autoClaimTimeout: 'Human verification timed out (a slider may be required). Open Settings → Accounts and press Claim credits.',
+    autoClaimManual: 'Verify manually',
     testRunning: 'Testing…',
     effectiveLine: 'Actually used: {label}',
     effectiveReason: 'Chosen because: {reason}',
@@ -903,9 +907,13 @@
         }
       }
 
-      function autoClaimPushNotice(tone, text) {
+      function autoClaimPushNotice(tone, text, action) {
         autoClaimLog.seq += 1;
-        autoClaimLog.notices = autoClaimLog.notices.concat([{ id: autoClaimLog.seq, tone: tone, text: text }]).slice(-4);
+        var notice = { id: autoClaimLog.seq, tone: tone, text: text };
+        // action 只存纯数据（账号 + 文案），不存组件闭包：提示放在模块级日志里，
+        // 可能跨实例重挂载被下一位运行器读到，按钮点击时要调用当前运行器的 openManual。
+        if (action !== undefined) notice.action = action;
+        autoClaimLog.notices = autoClaimLog.notices.concat([notice]).slice(-4);
         autoClaimEmit();
       }
 
@@ -1317,6 +1325,10 @@
         var pendingState = React.useState(undefined);
         var pending = pendingState[0];
         var setPending = pendingState[1];
+        // 自动验证失败后退到可见弹层：用户能拖滑块，这条路径在真实应用里验证过能领到。
+        var manualState = React.useState(undefined);
+        var manual = manualState[0];
+        var setManual = manualState[1];
         var pendingRef = React.useRef(undefined);
         pendingRef.current = pending;
         var workingRef = React.useRef(false);
@@ -1363,6 +1375,34 @@
             tryingRef.current = undefined;
           }
           if (release !== false) captchaRelease('auto');
+        }
+
+        /** 打开可见验证码弹层（失败兜底）：先 prepare 拿积分与凭证，再挂载对话框。 */
+        function openManual(accountId, accountName) {
+          void act('checkin-prepare', { accountId: accountId }).then(function (response) {
+            // 请求在途时运行器可能已经卸载；跨代回调不能写状态或污染共享提示日志。
+            if (!aliveRef.current) return;
+            var result = response !== undefined && response !== null ? response.result : undefined;
+            if (
+              response !== undefined && response !== null && response.ok === true
+              && result !== undefined && result !== null && result.outcome === 'ready'
+            ) {
+              setManual({ accountId: accountId, accountName: accountName, points: result.points });
+              return;
+            }
+            // 自动尝试失败后用户自己已经领过：如实报「不用领」，而不是空原因的「领取失败」。
+            if (result !== undefined && result !== null && result.outcome === 'already') {
+              autoClaimPushNotice('ok', t('autoClaimAlready', { name: accountName }));
+              return;
+            }
+            var message = result !== undefined && result !== null && typeof result.message === 'string' && result.message !== ''
+              ? result.message
+              : errorText(t, response === undefined || response === null ? undefined : response.error);
+            autoClaimPushNotice('bad', t('autoClaimFailed', { name: accountName, message: message }));
+          }, function () {
+            if (!aliveRef.current) return;
+            autoClaimPushNotice('bad', t('autoClaimFailed', { name: accountName, message: t('checkinVerifyFailed') }));
+          });
         }
 
         React.useEffect(function () {
@@ -1440,20 +1480,29 @@
               var message = result !== undefined && result !== null && typeof result.message === 'string' && result.message !== ''
                 ? result.message
                 : errorText(t, response === undefined || response === null ? undefined : response.error);
-              autoClaimPushNotice('bad', t('autoClaimFailed', { name: next.name, message: message }));
+              autoClaimPushNotice('bad', t('autoClaimFailed', { name: next.name, message: message }), {
+                label: t('autoClaimManual'),
+                accountId: next.accountId,
+                accountName: next.name
+              });
             }
             void reload();
           }, function () {
             if (!aliveRef.current) return;
             if (captchaSlot.holder !== 'auto') return;
             finishAttempt();
-            autoClaimPushNotice('bad', t('autoClaimFailed', { name: next.name, message: t('checkinVerifyFailed') }));
+            autoClaimPushNotice('bad', t('autoClaimFailed', { name: next.name, message: t('checkinVerifyFailed') }), {
+              label: t('autoClaimManual'),
+              accountId: next.accountId,
+              accountName: next.name
+            });
             void reload();
           });
         }, [status, pending, slotTick]);
 
         var tree = null;
-        if (pending !== undefined) {
+        // 手动弹层优先：可见兜底打开时绝不能再挂自动 dialog，两个阿里云 SDK 单例不能并存。
+        if (pending !== undefined && manual === undefined) {
           tree = h(CaptchaDialog, {
             key: pending.accountId,
             t: t,
@@ -1472,7 +1521,11 @@
                 return;
               }
               if (typeof message === 'string' && message !== '' && current !== undefined && current !== null) {
-                autoClaimPushNotice('bad', t('autoClaimFailed', { name: current.accountName, message: message }));
+                autoClaimPushNotice('bad', t('autoClaimFailed', { name: current.accountName, message: message }), {
+                  label: t('autoClaimManual'),
+                  accountId: current.accountId,
+                  accountName: current.accountName
+                });
               }
               void reload();
             },
@@ -1504,7 +1557,7 @@
           });
         }
 
-        if (notices.length === 0) return tree;
+        if (notices.length === 0 && manual === undefined) return tree;
         var stack = h(
           'div',
           { className: 'dsr-toast-stack' },
@@ -1518,6 +1571,16 @@
                 role: item.tone === 'bad' ? 'alert' : 'status'
               },
               h('span', { className: 'dsr-toast-text' }, item.text),
+              item.action === undefined
+                ? null
+                : h(Button, {
+                    onClick: function () {
+                      autoClaimDismiss(item.id);
+                      // 用当前运行器的 openManual：模块级 notice 可能来自上一代实例，
+                      // 存闭包会让按钮点到已卸载组件上（setState 失效，弹层永远不出来）。
+                      openManual(item.action.accountId, item.action.accountName);
+                    }
+                  }, item.action.label),
               h(Button, {
                 onClick: function () {
                   autoClaimDismiss(item.id);
@@ -1526,14 +1589,45 @@
             );
           })
         );
-        // 提示传送到 body：shell.overlay 有 z-index:20 的层叠上下文，留在里面会被
-        // 设置页弹层（z-index:1000）盖住。portal 不可用时退回原地渲染。
-        var floating = stack;
+        var pieces = notices.length === 0 ? [] : [stack];
+        if (manual !== undefined) {
+          // 失败兜底：可见验证码弹层。包一层 z-index 更高的定位容器，它才能盖住设置页
+          // 弹层（z-index:1000）；组件自己的 backdrop 在这个层叠上下文里再排。
+          pieces.push(h(
+            'div',
+            { key: 'manual', style: { position: 'fixed', inset: 0, zIndex: 1100 } },
+            h(CaptchaDialog, {
+              key: manual.accountId,
+              t: t,
+              accountId: manual.accountId,
+              accountName: manual.accountName,
+              points: manual.points,
+              onClose: function (message) {
+                setManual(undefined);
+                if (typeof message === 'string' && message !== '') {
+                  autoClaimPushNotice('bad', t('autoClaimFailed', { name: manual.accountName, message: message }));
+                }
+                void reload();
+              },
+              onSuccess: function (result) {
+                setManual(undefined);
+                var granted = result !== undefined && result !== null && typeof result.grantedPoints === 'number'
+                  ? credits(result.grantedPoints)
+                  : '—';
+                autoClaimPushNotice('ok', t('autoClaimSucceeded', { name: manual.accountName, points: granted }));
+                void reload();
+              }
+            })
+          ));
+        }
+        // 提示与手动弹层都传送到 body：shell.overlay 有 z-index:20 的层叠上下文，
+        // 留在里面会被设置页弹层盖住。portal 不可用时退回原地渲染。
+        var floating = pieces.length === 1 ? pieces[0] : h(React.Fragment, null, pieces);
         if (typeof document !== 'undefined' && ReactDOM !== undefined && typeof ReactDOM.createPortal === 'function') {
           try {
-            floating = ReactDOM.createPortal(stack, document.body);
+            floating = ReactDOM.createPortal(floating, document.body);
           } catch (portalError) {
-            floating = stack;
+            floating = pieces.length === 1 ? pieces[0] : h(React.Fragment, null, pieces);
           }
         }
         return tree === null ? floating : h(React.Fragment, null, tree, floating);
@@ -1863,14 +1957,14 @@
             };
           }
           // 不可见模式的兜底超时：SDK 的 TRACELESS 几秒内就该有结果；
-          // 需要滑块的场景没人能操作，20 秒后收手并如实报超时。
+          // 网络慢时也要留足余量，45 秒后才收手并如实报超时。
           if (invisible) {
             timeoutRef.current = window.setTimeout(function () {
               if (!aliveRef.current || settledRef.current) return;
               settledRef.current = true;
               timeoutRef.current = undefined;
               props.onClose(t('autoClaimTimeout'));
-            }, 20000);
+            }, 45000);
           }
           function fail(key) {
             if (!aliveRef.current) return;
@@ -2053,7 +2147,7 @@
           if (!invisible || phase !== 'ready') return undefined;
           var timer = window.setTimeout(function () {
             if (aliveRef.current && !settledRef.current) onStart();
-          }, 0);
+          }, 400);
           return function () { window.clearTimeout(timer); };
         }, [invisible, phase]);
 
