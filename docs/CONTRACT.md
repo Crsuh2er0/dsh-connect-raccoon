@@ -168,13 +168,17 @@
    不许写成 `{total: 0}` —— 「不知道」不等于「没有」。
 2. 时间一律 epoch 毫秒整数。
 3. 数组顺序有含义：`accounts` 按「当前 → 池成员 → 其余，再按到期时间升序」排。
-4. `state.lastAutoCheckinDay` 由宿主维护：自动签到每个北京时间日期最多一次，当天失败不自动重试；
-   浏览器只能通过 `settings` 动作改白名单字段，写不了这个字段。
+4. `state.lastAutoCheckinDay` 由宿主维护：**宿主侧**自动签到每个北京时间日期最多跑一次批次，
+   批次本身当天不重跑；浏览器只能通过 `settings` 动作改白名单字段，写不了这个字段。
+   注意这与**浏览器侧补领**是两层：补领对瞬时失败（凭证过期、限流、5xx、断网、超时）
+   最多重试 `AUTO_CLAIM_MAX_ATTEMPTS` 轮，两轮之间至少隔 `AUTO_CLAIM_RETRY_GAP_MS`。
 5. `checkin.source` 标明最近一次批量签到的发起方（`auto` / `manual`，没跑过为 `null`）。
-   浏览器只在 `source=auto` 且 `state.autoCheckin=true` 时自动补验证码领取（不可见弹层，
-   每个自动签到日期、每个账号只自动尝试一次，已尝试记录落在浏览器 localStorage，
-   刷新/重启后不会重复自动尝试）；手动批量签到仍用可见弹层。
-   `checkin-claim` 成功后保留原 `source`，不会把自动那批改成手动。
+   浏览器只在 `source=auto` 且 `state.autoCheckin=true` 时自动补验证码领取；
+   手动批量签到仍用可见弹层。`checkin-claim` 成功后保留原 `source`，不会把自动那批改成手动。
+   **这份快照会持久化**（`state.lastCheckin`）：宿主自动签到只拿到 `captcha-required`，
+   真正到账靠页面补领，而补领必须能在重启后仍看到「auto 来源的一批」。只存内存会让
+   DSH 一重启就永远补不了领，而 `lastAutoCheckinDay` 已写成今天、当天又不再重跑 ——
+   这正是「自动签到完全不生效」的成因。
 6. 自动补领只在 `source=auto` 时进行；用户在此期间手动点「批量签到」或「领取积分」时，
    手动弹层抢占验证码，自动补领让位。手动批次会把 `source` 改成 `manual`，因此当天剩余
    账号不再自动补领，需要用户在「账号池」tab 手动领取。

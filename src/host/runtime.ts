@@ -31,7 +31,7 @@ import { pickAccount } from './pool.ts';
 import { beijingDay, msUntilNextBeijingDay } from './auto-checkin.ts';
 import { createLoginManager, type LoginManager, type LoginView } from './login.ts';
 import { buildStatus, type CheckinPreparation, type CheckinResult, type CheckinSource, type StatusDocument } from './status.ts';
-import { normalizeEffortLevelsByModel, type PluginState } from '../state.ts';
+import { normalizeEffortLevelsByModel, type PersistedCheckin, type PluginState } from '../state.ts';
 import type { RaccoonAction } from './routes.ts';
 
 /** 自动签到定时器句柄的最小形状（Node 的 Timeout 有 unref；测试注入的可以是空对象）。 */
@@ -89,6 +89,28 @@ interface FailoverRecord {
 }
 
 /**
+ * 把持久化的签到快照还原成运行时形状。
+ *
+ * 只做形状转换，不做业务判断：过期与否由调用方（页面/自动补领）按 `lastRunAtMs` 决定。
+ *
+ * @param saved - 状态文件里的快照；没有时为 `null`。
+ * @returns 运行时使用的最近一次签到记录。
+ */
+function restoreCheckin(saved: PersistedCheckin | null | undefined): {
+  lastRunAtMs: number | null;
+  results: CheckinResult[];
+  source: CheckinSource | null;
+} {
+  if (saved === null || saved === undefined) return { lastRunAtMs: null, results: [], source: null };
+  return {
+    lastRunAtMs: saved.lastRunAtMs,
+    // 类型已由 state.ts 的 normalizeLastCheckin 收敛到同一组字面量联合，无需断言。
+    results: saved.results.map((item) => ({ ...item })),
+    source: saved.source,
+  };
+}
+
+/**
  * 建运行时。
  *
  * @param options - 仓库、账号、上游客户端与状态读写。
@@ -105,11 +127,16 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   let catalogError: string | null = null;
   let desktopProbe: DesktopProbe | null = null;
   let lastFailover: FailoverRecord | null = null;
-  let lastCheckin: { lastRunAtMs: number | null; results: CheckinResult[]; source: CheckinSource | null } = {
-    lastRunAtMs: null,
-    results: [],
-    source: null,
-  };
+  /**
+   * 最近一次批量签到的结果。
+   *
+   * 初值从持久化状态里读（见 `state.ts` 的 `lastCheckin`）：宿主自动签到只拿到
+   * `captcha-required`，真正到账靠页面自动补领，而补领必须看到「这是 auto 来源的一批」。
+   * 只存内存的话，DSH 重启后页面永远不知道该补领，当天又因为 `lastAutoCheckinDay`
+   * 已写而不再重跑 —— 那就是「自动签到完全不生效」的表现。
+   */
+  let lastCheckin: { lastRunAtMs: number | null; results: CheckinResult[]; source: CheckinSource | null } =
+    restoreCheckin(options.state()?.lastCheckin);
   let disposed = false;
   /** 自动签到的下一次触发句柄；开关关闭或卸载时清掉。 */
   let autoCheckinTimer: AutoCheckinTimer | undefined;
@@ -468,7 +495,15 @@ export function createRuntime(options: RuntimeOptions): Runtime {
         case 'checkin': {
           const ids = readOptionalIds(body, 'accountIds') ?? options.state().enabledAccounts;
           // 与自动签到共用一条串行队列：两边同时跑会各自读一次「今天没领过」。
-          const results = await serializeCheckin(() => runCheckin(ids, 'manual'));
+          // 写盘也放进锁内：否则并发批次会在锁外读到已被改写的 lastCheckin，
+          // 落盘的 source 与用户看到的批次对不上。
+          const results = await serializeCheckin(async () => {
+            const batch = await runCheckin(ids, 'manual');
+            // 手动批次同样落盘：不写的话重启后读回的是上一批 auto 快照，source 会
+            // 从 manual 回退成 auto，页面就会对已经放弃的账号重新发起自动补领。
+            await persistCheckin();
+            return batch;
+          });
           return { ok: true, results };
         }
 
@@ -486,12 +521,20 @@ export function createRuntime(options: RuntimeOptions): Runtime {
           if (typeof captchaParam !== 'string' || captchaParam === '') {
             throw actionError('bad-request', '缺少 captchaParam：请先完成人机验证');
           }
-          const result = await serializeCheckin(() => checkinClaim(id, captchaParam));
+          // 落账与写盘都放进串行锁：否则并发的手动/自动批次会在锁外读到
+          // 已经被对方改写的 lastCheckin，落盘的来源与用户看到的结果对不上。
+          const result = await serializeCheckin(async () => {
+            const claimed = await checkinClaim(id, captchaParam);
+            if (claimed.outcome === 'claimed' || claimed.outcome === 'already') {
+              const kept = lastCheckin.results.filter((item) => item.accountId !== id);
+              // 手动领取保留原来的来源：自动签到跑出来的那批结果仍是自动来源，
+              // 浏览器不该因为用户手动补领一个账号就把其余账号重新自动弹验证。
+              lastCheckin = { lastRunAtMs: now(), results: [...kept, claimed], source: lastCheckin.source };
+              await persistCheckin();
+            }
+            return claimed;
+          });
           if (result.outcome === 'claimed' || result.outcome === 'already') {
-            const kept = lastCheckin.results.filter((item) => item.accountId !== id);
-            // 手动领取保留原来的来源：自动签到跑出来的那批结果仍是自动来源，
-            // 浏览器不该因为用户手动补领一个账号就把其余账号重新自动弹验证。
-            lastCheckin = { lastRunAtMs: now(), results: [...kept, result], source: lastCheckin.source };
             return { ok: true, result };
           }
           return { ok: false, error: { code: result.code ?? 'upstream-error', message: result.message }, result };
@@ -789,6 +832,30 @@ export function createRuntime(options: RuntimeOptions): Runtime {
       .map((account) => account.id);
   }
 
+  /**
+   * 把最近一次签到快照写进状态文件。
+   *
+   * 失败不抛：写盘失败只该让「重启后补领」失效，不该让这次签到本身报错。
+   */
+  async function persistCheckin(extra?: Pick<PluginState, 'lastAutoCheckinDay'>): Promise<boolean> {
+    if (disposed) return false;
+    if (lastCheckin.lastRunAtMs === null || lastCheckin.source === null) return false;
+    try {
+      await options.saveState({
+        ...extra,
+        lastCheckin: {
+          lastRunAtMs: lastCheckin.lastRunAtMs,
+          results: lastCheckin.results.map((item) => ({ ...item })),
+          source: lastCheckin.source,
+        },
+      });
+      return true;
+    } catch (error) {
+      options.warn(`签到结果写入状态失败（重启后需重新签到）：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+
   /** 跑一批签到并把结果记进状态文档；`source` 标明是自动还是手动发起。 */
   async function runCheckin(ids: readonly string[], source: CheckinSource): Promise<CheckinResult[]> {
     const results: CheckinResult[] = [];
@@ -819,7 +886,11 @@ export function createRuntime(options: RuntimeOptions): Runtime {
       autoCheckinAttemptDay = today;
       const results = await runCheckin(ids, 'auto');
       if (disposed) return;
-      await options.saveState({ lastAutoCheckinDay: today });
+      // 一次写盘同时落下「今天跑过」与「这批结果」：分两次写会让两者之间出现
+      // 「日期已占、结果还没落」的窗口，重启就丢结果（这正是原 bug 的形状）。
+      // persistCheckin 已经把两件事合并成一次写；它内部吞掉异常并给出警告，
+      // 这里不再补第二次写 —— 那会让「写盘失败」变成两次失败尝试。
+      await persistCheckin({ lastAutoCheckinDay: today });
       const unfinished = results.filter(
         (item) => item.outcome === 'failed' || item.outcome === 'captcha-required',
       ).length;

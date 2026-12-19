@@ -125,6 +125,27 @@ const leaked = [...source.matchAll(/\b(accessToken|refreshToken|access_token|ref
 if (leaked === 0) console.log('ok   bundle 里没有令牌字段（含 claim_token）');
 else problems.push(`bundle 里出现令牌字段 ${String(leaked)} 处（必须删掉）`);
 
+// 8. 运行产物与源一致：浏览器真正加载的是 lib/client.js（package.json exports './client'），
+//    只改 src/client/bundle.js 而忘了 copy-client，本地自检全绿、实际跑的却是旧代码。
+//    2026-12-19 真的踩过：一份 nextAt 清理只进了 src，lib 里没有，运行时定时器空转。
+//    这里直接比内容；lib 不存在时跳过（首次构建前）。
+try {
+  const built = readFileSync('lib/client.js', 'utf8');
+  if (built === source) {
+    console.log('ok   lib/client.js 与 src/client/bundle.js 一致');
+  } else {
+    problems.push('lib/client.js 与 src/client/bundle.js 不一致：先跑 node scripts/copy-client.mjs（否则用户跑的是旧代码）');
+  }
+} catch (error) {
+  // 只有「文件还不存在」（首次构建前）可以跳过。读不动、是目录、权限被拒
+  // 都必须报错 —— 否则守卫会被一个静默的 catch 架空，等于没有。
+  if (error !== null && typeof error === 'object' && error.code === 'ENOENT') {
+    console.log('note lib/client.js 不存在，跳过产物一致性检查');
+  } else {
+    problems.push(`读不到 lib/client.js，无法确认产物与源一致：${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 if (problems.length > 0) {
   console.error('\n发现问题：');
   for (const problem of problems) console.error(`  - ${problem}`);

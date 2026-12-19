@@ -250,6 +250,108 @@ test('自动签到：dispose 后不再发起写请求', async () => {
   assert.ok(!h.calls.some((call) => call.includes('acc_0000000000000002')), 'dispose 后不应再请求下一个账号');
 });
 
+test('自动签到：结果落盘，重启后仍能被页面读到（否则补领永远不触发）', async () => {
+  const persisted: Array<Partial<PluginState>> = [];
+  const h = harness({
+    state: { autoCheckin: true },
+    saveState: async (patch) => {
+      persisted.push(patch);
+      return h.state();
+    },
+  });
+  h.runtime.syncAutoCheckin();
+  await waitFor(() => persisted.some((patch) => patch.lastCheckin !== undefined));
+
+  const written = persisted.find((patch) => patch.lastCheckin !== undefined)?.lastCheckin;
+  assert.notEqual(written, undefined, '跑完必须把 lastCheckin 写进状态');
+  assert.equal(written?.source, 'auto', '写盘的来源必须是 auto');
+  assert.equal(written?.results[0]?.outcome, 'captcha-required', '需验证的结论必须一并写盘');
+  h.runtime.dispose();
+});
+
+test('重启后：从状态文件读回的签到结果仍标为 auto 来源', async () => {
+  const h = harness({
+    state: {
+      autoCheckin: true,
+      lastAutoCheckinDay: '2026-12-14',
+      lastCheckin: {
+        lastRunAtMs: NOW,
+        source: 'auto',
+        results: [{ accountId: 'acc_0000000000000001', outcome: 'captcha-required', message: '可领取 300 积分' }],
+      },
+    },
+  });
+  const status = await h.runtime.status();
+
+  assert.equal(status.checkin.source, 'auto', '重启后来源不能丢：页面靠它决定是否自动补领');
+  assert.equal(status.checkin.lastRunAtMs, NOW, '重启后时间戳不能丢');
+  assert.equal(status.checkin.results[0]?.outcome, 'captcha-required', '重启后结果不能丢');
+  assert.deepEqual(h.calls, [], '同一天已跑过，重启后不该再打上游');
+  h.runtime.dispose();
+});
+
+test('自动签到：写盘失败时不重复写第二次（避免一次失败变两次）', async () => {
+  const patches: Array<Partial<PluginState>> = [];
+  const h = harness({
+    state: { autoCheckin: true },
+    saveState: async (patch) => {
+      patches.push(patch);
+      throw new Error('disk full');
+    },
+  });
+  h.runtime.syncAutoCheckin();
+  await waitFor(() => patches.length > 0);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  assert.equal(patches.length, 1, '写盘失败时只该有一次尝试，不该补写第二次');
+  assert.notEqual(patches[0]?.lastCheckin, undefined, '那一次尝试必须同时带上结果与日期');
+  assert.equal(patches[0]?.lastAutoCheckinDay, '2026-12-14', '日期要与结果合并进同一次写');
+  h.runtime.dispose();
+});
+
+test('手动批量签到也落盘：否则重启后 source 会从 manual 回退成 auto', async () => {
+  const persisted: Array<Partial<PluginState>> = [];
+  const h = harness({
+    saveState: async (patch) => {
+      persisted.push(patch);
+      return h.state();
+    },
+  });
+  await h.runtime.run('checkin', { accountIds: ['acc_0000000000000001'] });
+
+  const written = persisted.find((patch) => patch.lastCheckin !== undefined)?.lastCheckin;
+  assert.notEqual(written, undefined, '手动批次必须落盘');
+  assert.equal(written?.source, 'manual', '落盘的来源必须是 manual');
+  h.runtime.dispose();
+});
+
+test('checkin-claim 成功后落盘：补领结果不会随重启丢失', async () => {
+  const persisted: Array<Partial<PluginState>> = [];
+  const h = harness({
+    state: { autoCheckin: true },
+    saveState: async (patch) => {
+      persisted.push(patch);
+      return h.state();
+    },
+  });
+  h.runtime.syncAutoCheckin();
+  await waitFor(() => persisted.some((patch) => patch.lastCheckin !== undefined));
+  persisted.length = 0;
+
+  await h.runtime.run('checkin-prepare', { accountId: 'acc_0000000000000001' });
+  await h.runtime.run('checkin-claim', { accountId: 'acc_0000000000000001', captchaParam: 'verify-token' });
+
+  const written = persisted.find((patch) => patch.lastCheckin !== undefined)?.lastCheckin;
+  assert.notEqual(written, undefined, 'claim 成功后必须落盘');
+  assert.equal(written?.source, 'auto', '补领不改变来源：仍是自动那批');
+  assert.equal(
+    written?.results.find((item) => item.accountId === 'acc_0000000000000001')?.outcome,
+    'claimed',
+    '落盘的结果应反映已领取',
+  );
+  h.runtime.dispose();
+});
+
 test('settings 动作不能写 lastAutoCheckinDay', async () => {
   const h = harness();
   await h.runtime.run('settings', { patch: { lastAutoCheckinDay: '2099-01-01' } });
